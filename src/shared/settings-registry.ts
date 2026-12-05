@@ -520,7 +520,7 @@ export const SETTINGS: SettingDef[] = [
     type: 'text',
     default: '',
     label: 'Receipt / invoice printer',
-    help: 'Picked from printers your computer already knows. Use an A4/office or receipt printer — not the Zebra (that goes in Label printer). Leave blank to choose each time in the print window.',
+    help: 'Picked from printers Windows (or this Mac) already knows. Use an A4/office or receipt printer — not the Zebra (that goes in Label printer). Leave blank to choose each time in the print window.',
     group: 'hardware'
   },
   { key: 'printer.copies', type: 'number', default: 1, label: 'Receipt copies', group: 'hardware', min: 1, max: 5 },
@@ -622,7 +622,7 @@ export const SETTINGS: SettingDef[] = [
     type: 'text',
     default: '',
     label: 'Label printer',
-    help: 'Picked from printers your computer already knows (Zebra LP2824 and similar). Leave blank to save labels as a PDF instead. For a Zebra roll set Labels across = 1 and size to your sticker (often 50×25 mm).',
+    help: 'Picked from printers already installed on this computer (Zebra LP2824 and similar). No extra sharing step — just pick it and print. Leave blank to save labels as a PDF instead. For a Zebra roll set Labels across = 1 and size to your sticker (often 50×25 mm).',
     group: 'hardware'
   },
 

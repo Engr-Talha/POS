@@ -58,9 +58,15 @@ vi.mock('../logger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }))
 
-const { parseKickCode, resolveWidth, clampCopies, printReceipt, openCashDrawer } = await import(
-  './printer'
-)
+const {
+  parseKickCode,
+  resolveWidth,
+  clampCopies,
+  printReceipt,
+  openCashDrawer,
+  resolvePrinterDeviceName,
+  looksLikeLabelPrinter
+} = await import('./printer')
 
 beforeEach(() => {
   // These mocks live at module scope (vi.mock is hoisted), so their call history OUTLIVES a test.
@@ -266,6 +272,31 @@ describe('openCashDrawer', () => {
     expect(args).toContain('TM-T82')
   })
 
+  /**
+   * REGRESSION — Windows shops. The old path was `copy /b … \\localhost\Printer`, which ONLY works
+   * when the printer is Shared. A non-technical owner never shares it, so labels and the drawer
+   * silently failed on every Windows till. Winspool via PowerShell needs no share.
+   */
+  it('on Windows sends RAW via PowerShell (Winspool), not copy /b to a share', async () => {
+    const original = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const outcome = await openCashDrawer({
+        kickCode: '27,112,0,25,250',
+        printerName: 'ZDesigner LP 2824'
+      })
+
+      expect(outcome.opened).toBe(true)
+      const [command, args] = execFileMock.mock.calls[0] as [string, string[]]
+      expect(command).toBe('powershell.exe')
+      expect(args).toContain('-File')
+      expect(args.join(' ')).not.toMatch(/copy/i)
+      expect(args.join(' ')).not.toMatch(/localhost/i)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original })
+    }
+  })
+
   /** The owner mistyped the code in Settings. Tell them THAT — not "spawn ENOENT". */
   it('does NOT throw on a bad kick code, and hands back the owner-facing sentence', async () => {
     const outcome = await openCashDrawer({ kickCode: 'ESC p', printerName: '' })
@@ -285,5 +316,16 @@ describe('openCashDrawer', () => {
 
     expect(outcome.opened).toBe(false)
     expect(outcome.problem).toMatch(/plugged into the receipt printer/i)
+  })
+})
+
+describe('resolvePrinterDeviceName', () => {
+  it('returns the request unchanged when no window / no printers are available', async () => {
+    expect(await resolvePrinterDeviceName('  HP LaserJet 3055  ')).toBe('HP LaserJet 3055')
+  })
+
+  it('recognises common label-printer names', () => {
+    expect(looksLikeLabelPrinter('ZDesigner LP 2824')).toBe(true)
+    expect(looksLikeLabelPrinter('HP LaserJet 3055')).toBe(false)
   })
 })

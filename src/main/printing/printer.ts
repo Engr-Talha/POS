@@ -67,12 +67,18 @@ import log from '../logger'
 const PRINT_TIMEOUT_MS = 20_000
 /** The OS print dialog waits for a human — do not kill it after 20 seconds. */
 const PRINT_DIALOG_TIMEOUT_MS = 5 * 60_000
+/** Drawer kick is tiny; give the spooler a short fuse. */
+const DRAWER_TIMEOUT_MS = 5_000
+/**
+ * EPL label jobs (and a fat GW bitmap) can take longer to hand to the Windows spooler than a
+ * five-byte drawer kick. Same safety valve idea as PRINT_TIMEOUT_MS — never hang the till forever.
+ */
+const RAW_TIMEOUT_MS = 30_000
 
 /** Zebra / Eltron label printers — they cannot print an A4 invoice via Chromium. */
 export function looksLikeLabelPrinter(name: string): boolean {
   return /zebra|eltron|lp[\s_-]?28|zd\d|zt\d|gk\d|gx\d|zdesigner|label/i.test(name)
 }
-const DRAWER_TIMEOUT_MS = 5_000
 
 /** `printer.copies` is 1–5 in the registry. A hand-edited settings row is not to be trusted. */
 const MIN_COPIES = 1
@@ -290,7 +296,7 @@ export async function printInvoiceA4(
     )
     if (office.length === 0) {
       log.warn(
-        `[printer] A4 ${data.kind} ${data.number}: no office printer on this Mac — suggest PDF`
+        `[printer] A4 ${data.kind} ${data.number}: no office printer on this computer — suggest PDF`
       )
       return {
         printed: false,
@@ -303,6 +309,9 @@ export async function printInvoiceA4(
     }
     // Prefer the first office printer for a silent job when the shop left Settings blank.
     deviceName = office[0]!.name
+  } else {
+    // Settings may hold a name typed on another PC, or Windows displayName vs name drift.
+    deviceName = await resolvePrinterDeviceName(deviceName)
   }
 
   const printerName = deviceName === '' ? null : deviceName
@@ -391,8 +400,13 @@ async function printHtml(
   writeFileSync(file, html, 'utf8')
 
   const paper = options.paper ?? 'thermal'
+  // Match Settings → OS list (case / displayName), so a Windows silent job does not miss the queue.
+  const deviceName =
+    options.deviceName.trim() === ''
+      ? ''
+      : await resolvePrinterDeviceName(options.deviceName.trim())
   // Named printer → silent (hidden window). No name → OS dialog needs a VISIBLE window.
-  const silent = options.deviceName !== ''
+  const silent = deviceName !== ''
 
   const window = new BrowserWindow({
     show: !silent,
@@ -444,7 +458,7 @@ async function printHtml(
           margins: paper === 'a4' ? { marginType: 'default' } : { marginType: 'none' },
           copies: options.copies,
           ...(pageSize ? { pageSize } : {}),
-          ...(options.deviceName === '' ? {} : { deviceName: options.deviceName })
+          ...(deviceName === '' ? {} : { deviceName })
         },
         (success, failureReason) => {
           clearTimeout(timer)
@@ -470,7 +484,7 @@ export async function printLabelsEpl(
   eplJob: Buffer,
   deviceName: string
 ): Promise<void> {
-  const name = deviceName.trim()
+  let name = deviceName.trim()
   if (name === '') {
     throw new AppError(
       ErrorCode.VALIDATION,
@@ -486,6 +500,8 @@ export async function printLabelsEpl(
     )
   }
 
+  name = await resolvePrinterDeviceName(name)
+
   try {
     await sendRaw(eplJob, name)
     log.info(`[printer] labels (EPL ${eplJob.length} bytes) sent to ${name}`)
@@ -495,7 +511,7 @@ export async function printLabelsEpl(
     log.error(`[printer] labels DID NOT PRINT on ${name}: ${technical}`)
     throw new AppError(
       ErrorCode.UNKNOWN,
-      `The labels did not print on ${name}. Check the printer is on, has labels loaded, and that its name in Settings matches exactly (System Settings → Printers).`,
+      `The labels did not print on ${name}. Check the printer is on, has labels loaded, and that Settings → Label printer shows the same name Windows lists under Printers & scanners.`,
       technical
     )
   }
@@ -582,6 +598,36 @@ export async function listPrinters(): Promise<PrinterInfo[]> {
   )
 }
 
+/**
+ * Map a Settings printer string to the `device.name` Chromium / Winspool actually accept.
+ *
+ * Windows often shows a friendlier `displayName` than the queue name; a shop that picks from our
+ * dropdown is fine, but a name typed by hand (or copied from another PC) can be off by case or use
+ * the display label. Prefer an exact `name` hit, then exact `displayName`, then case-insensitive.
+ * If nothing matches, return the trimmed request unchanged so the OS error still names what we tried.
+ */
+export async function resolvePrinterDeviceName(requested: string): Promise<string> {
+  const want = requested.trim()
+  if (want === '') return ''
+
+  const devices = await listPrinters()
+  if (devices.length === 0) return want
+
+  const exactName = devices.find((p) => p.name === want)
+  if (exactName) return exactName.name
+
+  const exactDisplay = devices.find((p) => p.displayName === want)
+  if (exactDisplay) return exactDisplay.name
+
+  const lower = want.toLowerCase()
+  const loose = devices.find(
+    (p) => p.name.toLowerCase() === lower || p.displayName.toLowerCase() === lower
+  )
+  if (loose) return loose.name
+
+  return want
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // The cash drawer
 // ═════════════════════════════════════════════════════════════════════════════
@@ -603,7 +649,8 @@ export type OpenDrawerOptions = {
 export async function openCashDrawer(options: OpenDrawerOptions): Promise<DrawerOutcome> {
   try {
     const bytes = parseKickCode(options.kickCode)
-    await sendRaw(bytes, options.printerName.trim())
+    const printerName = await resolvePrinterDeviceName(options.printerName.trim())
+    await sendRaw(bytes, printerName)
 
     log.info('[drawer] kick code sent')
     return { opened: true, problem: null }
@@ -625,21 +672,20 @@ export async function openCashDrawer(options: OpenDrawerOptions): Promise<Drawer
 /**
  * RAW BYTES TO THE PRINTER — the one thing Chromium cannot do for us.
  *
- * `webContents.print()` goes through the printer *driver*, which renders a page. ESC/POS is not a
- * page; it is a command to the firmware. So the bytes go to the OS spooler as a RAW job instead.
+ * `webContents.print()` goes through the printer *driver*, which renders a page. ESC/POS / EPL is not
+ * a page; it is a command to the firmware. So the bytes go to the OS spooler as a RAW job instead.
  *
- *   WINDOWS  `copy /b <file> \\localhost\<printer>` — the standard raw-print route, and the reason
- *            `printer.name` MUST be set: there is no "default share" to copy to. It requires the
- *            printer to be SHARED under that exact name (Printer properties → Sharing → Share this
- *            printer). This is the one step of this app's setup that is not a single click, and it is
- *            called out in the hand-over notes.
+ *   WINDOWS  Winspool `OpenPrinter` + `WritePrinter` with datatype RAW (then XPS_PASS for Type-4
+ *            drivers). Uses the installed printer name from Settings — NO printer sharing, NO
+ *            `copy /b \\localhost\…`. Sharing was the old route and a non-technical shop never gets
+ *            that far; labels and the cash drawer simply never worked on Windows. (CLAUDE.md §2.)
  *
  *   macOS / Linux  `lp -o raw` — CUPS passes the bytes through untouched. An empty printer name uses
- *            the system default, which is why the drawer can be tested on the dev machine at all.
+ *            the system default, which is why the drawer can be tested on the Mac at all.
  */
 async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-drawer-'))
-  const file = join(dir, 'kick.bin')
+  const dir = mkdtempSync(join(tmpdir(), 'pos-raw-'))
+  const file = join(dir, 'job.bin')
   writeFileSync(file, bytes)
 
   try {
@@ -647,16 +693,115 @@ async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
       if (printerName === '') {
         throw new AppError(
           ErrorCode.VALIDATION,
-          'Please choose your receipt printer in Settings → Hardware before using the cash drawer.',
-          'a raw drawer kick on Windows needs an explicit printer name to copy to'
+          'Please choose the printer in Settings → Printer, drawer & scanner (the one that is plugged in), then try again.',
+          'a raw job on Windows needs an explicit printer name'
         )
       }
-      await run('cmd', ['/c', 'copy', '/b', file, `\\\\localhost\\${printerName}`])
+      await sendRawWindows(file, printerName)
     } else {
       const args =
         printerName === '' ? ['-o', 'raw', file] : ['-d', printerName, '-o', 'raw', file]
-      await run('lp', args)
+      await run('lp', args, RAW_TIMEOUT_MS)
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Windows RAW print via winspool — no share required.
+ *
+ * PowerShell + a tiny P/Invoke helper (no native npm module — the project path has spaces and
+ * node-gyp is a known trap). Tries datatype `RAW` first; Type-4 / XPS Zebra drivers need
+ * `XPS_PASS` or the job is accepted and then silently discarded.
+ */
+async function sendRawWindows(filePath: string, printerName: string): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'pos-raw-ps-'))
+  const scriptPath = join(dir, 'send-raw.ps1')
+  // Embed paths as single-quoted PowerShell literals (escape embedded single quotes).
+  const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -Language CSharp -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PosRawPrinter {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public class DocInfo {
+    [MarshalAs(UnmanagedType.LPWStr)] public string pDocName;
+    [MarshalAs(UnmanagedType.LPWStr)] public string pOutputFile;
+    [MarshalAs(UnmanagedType.LPWStr)] public string pDataType;
+  }
+  [DllImport("winspool.Drv", EntryPoint = "OpenPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool OpenPrinter(string name, out IntPtr hPrinter, IntPtr defaults);
+  [DllImport("winspool.Drv", EntryPoint = "ClosePrinter", SetLastError = true)]
+  public static extern bool ClosePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint = "StartDocPrinterW", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool StartDocPrinter(IntPtr hPrinter, int level, [In] DocInfo di);
+  [DllImport("winspool.Drv", EntryPoint = "EndDocPrinter", SetLastError = true)]
+  public static extern bool EndDocPrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint = "StartPagePrinter", SetLastError = true)]
+  public static extern bool StartPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint = "EndPagePrinter", SetLastError = true)]
+  public static extern bool EndPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint = "WritePrinter", SetLastError = true)]
+  public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int count, out int written);
+
+  public static void Send(string printer, byte[] data, string dataType) {
+    IntPtr hPrinter;
+    if (!OpenPrinter(printer, out hPrinter, IntPtr.Zero))
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "OpenPrinter");
+    try {
+      var di = new DocInfo { pDocName = "Insha POS", pOutputFile = null, pDataType = dataType };
+      if (!StartDocPrinter(hPrinter, 1, di))
+        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "StartDocPrinter");
+      try {
+        if (!StartPagePrinter(hPrinter))
+          throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "StartPagePrinter");
+        var handle = GCHandle.Alloc(data, GCHandleType.Pinned);
+        try {
+          int written;
+          if (!WritePrinter(hPrinter, handle.AddrOfPinnedObject(), data.Length, out written))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "WritePrinter");
+          if (written != data.Length)
+            throw new System.IO.IOException("The spooler took " + written + " of " + data.Length + " bytes.");
+        } finally { handle.Free(); }
+        EndPagePrinter(hPrinter);
+      } finally { EndDocPrinter(hPrinter); }
+    } finally { ClosePrinter(hPrinter); }
+  }
+}
+"@
+$printer = ${psQuote(printerName)}
+$path = ${psQuote(filePath)}
+$bytes = [System.IO.File]::ReadAllBytes($path)
+$errors = @()
+foreach ($dataType in @('RAW', 'XPS_PASS')) {
+  try {
+    [PosRawPrinter]::Send($printer, $bytes, $dataType)
+    exit 0
+  } catch {
+    $errors += ($dataType + ': ' + $_.Exception.Message)
+  }
+}
+Write-Error ("Raw print failed for " + $printer + " — " + ($errors -join ' | '))
+exit 1
+`.trim()
+
+  try {
+    writeFileSync(scriptPath, script, 'utf8')
+    await run(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      RAW_TIMEOUT_MS
+    )
+  } catch (error) {
+    const technical = error instanceof Error ? error.message : String(error)
+    throw new AppError(
+      ErrorCode.UNKNOWN,
+      `Could not send the job to "${printerName}". Open Settings → Printer, drawer & scanner, pick that printer from the list (it must match the name Windows shows under Printers & scanners), make sure it is switched on, then try again.`,
+      technical
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
