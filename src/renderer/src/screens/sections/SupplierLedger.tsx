@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ActionIcon,
   Alert,
   Badge,
   Button,
@@ -17,7 +18,8 @@ import {
   Tooltip
 } from '@mantine/core'
 import { notifications } from '@mantine/notifications'
-import { ArrowLeft, CircleAlert, HandCoins, MapPin, Pencil, Phone } from 'lucide-react'
+import { ArrowLeft, CircleAlert, Eye, HandCoins, MapPin, Pencil, Phone } from 'lucide-react'
+import { PurchaseDetailDrawer } from './Purchases'
 import type {
   Supplier,
   SupplierLedgerKind,
@@ -144,6 +146,8 @@ export function SupplierLedger({
   const [pageSize, setPageSize] = useState(PAGE_SIZE)
   const [refresh, setRefresh] = useState(0)
   const [paying, setPaying] = useState(false)
+  /** Purchase bill opened from the statement eye icon — same side drawer as Purchases. */
+  const [viewPurchaseId, setViewPurchaseId] = useState<number | null>(null)
 
   const { items: types } = useLookupList('supplier_type')
   const typeLabel = useMemo(() => {
@@ -356,6 +360,9 @@ export function SupplierLedger({
                       key={`${row.kind}-${row.refId}`}
                       row={row}
                       currencySymbol={currencySymbol}
+                      onViewPurchase={
+                        row.kind === 'purchase' ? () => setViewPurchaseId(row.refId) : undefined
+                      }
                     />
                   ))}
                 </Table.Tbody>
@@ -383,6 +390,18 @@ export function SupplierLedger({
         balance={balance}
         onRecorded={afterPayment}
       />
+
+      <PurchaseDetailDrawer
+        purchaseId={viewPurchaseId}
+        readOnly={readOnly}
+        currencySymbol={currencySymbol}
+        canReturn={false}
+        canVoid={false}
+        onReturned={() => setRefresh((n) => n + 1)}
+        onVoided={() => setRefresh((n) => n + 1)}
+        onCorrect={() => setViewPurchaseId(null)}
+        onClose={() => setViewPurchaseId(null)}
+      />
     </Stack>
   )
 }
@@ -393,10 +412,13 @@ export function SupplierLedger({
 
 function StatementRow({
   row,
-  currencySymbol
+  currencySymbol,
+  onViewPurchase
 }: {
   row: SupplierLedgerRow
   currencySymbol: string
+  /** Purchase rows only — opens the bill in the side drawer. */
+  onViewPurchase?: () => void
 }): React.JSX.Element {
   const badge = KIND_BADGE[row.kind]
   const balanceColor = row.balanceAfter > 0 ? 'red' : row.balanceAfter < 0 ? 'teal' : 'dimmed'
@@ -412,6 +434,19 @@ function StatementRow({
             {badge.label}
           </Badge>
           <Text size="sm">{row.description}</Text>
+          {onViewPurchase && (
+            <Tooltip label="View this bill">
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                size="sm"
+                aria-label="View this bill"
+                onClick={onViewPurchase}
+              >
+                <Eye size={16} />
+              </ActionIcon>
+            </Tooltip>
+          )}
         </Group>
       </Table.Td>
       <Table.Td ta="right">

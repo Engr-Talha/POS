@@ -91,6 +91,13 @@ export type Product = {
 
   /** 4-dp COST — weighted average. NOT money. */
   costPrice: number
+  /**
+   * Last typed supplier price on the Item Detail price chain (4-dp cost). Remembers the box so
+   * reopen does not rebuild it from unit cost and wipe the discount %.
+   */
+  listSupplierPrice: number
+  /** Last typed discount on that chain, basis points (10% = 1000). */
+  listDiscountBp: number
   /** 2-dp money minor units. */
   retailPrice: number
   /** 2-dp money minor units. */
@@ -265,6 +272,11 @@ export type ProductDetail = {
   batches: Batch[]
   /** BALANCE QUANTITY on the form — READ-ONLY. Derived from movements. */
   stock: StockLevel
+  /**
+   * True when this item has never had a stock movement. Catalogue unit cost may still be typed.
+   * Once any movement exists, cost is the purchase average and the form must not overwrite it.
+   */
+  costEditable: boolean
 }
 
 /** The legacy "SHOW HISTORY" panel. */
@@ -378,6 +390,9 @@ export const CreateProductInput = z.object({
 
   /** 4-dp cost. Seeded from the price chain in the form; re-averaged by every purchase after that. */
   costPrice: CostUnits.default(0),
+  /** Price-chain memory — what was typed for supplier price / discount, so reopen shows the same. */
+  listSupplierPrice: CostUnits.default(0),
+  listDiscountBp: DiscountBp.default(0),
   retailPrice: MoneyMinor.default(0),
   wholesalePrice: MoneyMinor.default(0),
 
@@ -425,17 +440,23 @@ export const UpdateProductInput = z.object({
   sizeVolume: z.string().trim().max(100).nullish(),
 
   /**
-   * NOTE: there is NO costPrice here, on purpose.
+   * Initial catalogue cost ONLY — allowed when the product's current cost_price is still 0.
    *
-   * cost_price is the weighted average of what the shop actually PAID — derived from
-   * stock_movements, exactly like stock on hand. It is not a field you type; it is a consequence of
-   * buying things. Letting the form write it (which it used to) meant editing an item's supplier
-   * price silently revalued stock already sitting on the shelf, with no movement and no journal
-   * behind it — so the ledger and the stock report quietly disagreed and nothing caught it.
+   * Once the shop has paid for stock, cost_price is the weighted average of stock_movements.unit_cost
+   * and the form must NOT overwrite it (that used to silently revalue stock with no movement and no
+   * journal). The service refuses a costPrice write when the stored cost is already > 0; a real cost
+   * correction goes through stock.adjust().
    *
-   * Retail and wholesale ARE typed by a human, so they stay. A change to either is a PRICE CHANGE
-   * and the service audit-logs it (who, when, before, after).
+   * This field exists so a brand-new / never-purchased item is not stuck at Rs 0 forever after the
+   * first save — the create path already accepts costPrice; edit must be able to set it the first
+   * time too.
    */
+  costPrice: CostUnits.optional(),
+
+  /** Always writable — catalogue memory for the price-chain boxes, not the stock average. */
+  listSupplierPrice: CostUnits.optional(),
+  listDiscountBp: DiscountBp.optional(),
+
   retailPrice: MoneyMinor.optional(),
   wholesalePrice: MoneyMinor.optional(),
 

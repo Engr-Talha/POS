@@ -132,6 +132,8 @@ export type ReturnDetail = Return & {
   /** Joined for display, not stored on the return. */
   saleInvoiceNo?: string | null
   customerId?: number | null
+  /** Customer display name — for the credit-note paper and the detail drawer. */
+  customerName?: string | null
   cashierName?: string | null
   /** lookups('payment_method').label for the refund tender. */
   refundMethodLabel?: string | null

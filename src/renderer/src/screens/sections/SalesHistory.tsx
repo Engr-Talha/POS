@@ -22,6 +22,7 @@ import { notifications } from '@mantine/notifications'
 import {
   CircleAlert,
   Clock,
+  FileDown,
   FileX2,
   Hash,
   Printer,
@@ -313,7 +314,11 @@ export function SalesHistory({
 // The detail drawer — the sale's frozen lines, its payments, and a reprint button.
 // ─────────────────────────────────────────────────────────────────────────────
 
-function SaleDetailDrawer({
+/**
+ * THE SALE BILL — frozen lines, payments, reprint. Exported so the customer ledger can open the same
+ * invoice from a credit-sale statement row (eye icon), the way the supplier ledger opens a purchase.
+ */
+export function SaleDetailDrawer({
   saleId,
   currencySymbol,
   onCorrectInvoice,
@@ -321,8 +326,11 @@ function SaleDetailDrawer({
 }: {
   saleId: number | null
   currencySymbol: string
-  /** Fired after the wrong sale is voided; the parent seeds the Sell cart from its lines. */
-  onCorrectInvoice: (saleId: number) => void
+  /**
+   * Fired after the wrong sale is voided; the parent seeds the Sell cart from its lines.
+   * Optional — the customer ledger opens this drawer read-only for the bill (no correct path wired).
+   */
+  onCorrectInvoice?: (saleId: number) => void
   onClose: () => void
 }): React.JSX.Element {
   const [sale, setSale] = useState<SaleDetail | null>(null)
@@ -370,6 +378,17 @@ function SaleDetailDrawer({
       return
     }
 
+    if (result.data.savedAsPdf) {
+      notifications.show({
+        color: 'teal',
+        icon: <Printer size={18} />,
+        title: 'Invoice saved as PDF',
+        message:
+          'No A4 printer on this computer — the invoice was saved as a PDF. Open that file to print or email it.'
+      })
+      return
+    }
+
     if (result.data.printed) {
       notifications.show({
         color: 'teal',
@@ -383,7 +402,30 @@ function SaleDetailDrawer({
         icon: <TriangleAlert size={18} />,
         title: 'The receipt did not print',
         message: result.data.problem ?? 'Check the printer and try again.',
-        autoClose: 7000
+        autoClose: 8000
+      })
+    }
+  }
+
+  async function savePdf(): Promise<void> {
+    if (saleId === null) return
+    setPrinting(true)
+    const result = await window.pos.printing.saveInvoicePdf({ id: saleId })
+    setPrinting(false)
+    if (!result.ok) {
+      notifications.show({
+        color: 'red',
+        title: 'Could not save the invoice',
+        message: result.error.userMessage
+      })
+      return
+    }
+    if (result.data.savedPath) {
+      notifications.show({
+        color: 'teal',
+        icon: <Printer size={18} />,
+        title: 'Invoice saved',
+        message: 'The invoice was saved as a PDF — open it and print from there if you need paper.'
       })
     }
   }
@@ -598,12 +640,11 @@ function SaleDetailDrawer({
           )}
 
           {/* ── Correct this invoice ─────────────────────────────────────── */}
-          {/* Only a COMPLETED sale can be corrected. Reverse + re-enter: this cancels the wrong invoice
-              (kept for the record, stock back on the shelf) and re-rings its lines as a NEW one, so the
-              books are never silently rewritten. A sale WITH RETURNS against it cannot be voided — the
-              two would double-reverse — so we say why instead of offering a dead-end button. A voided
-              sale has nothing to correct. */}
-          {sale.status === 'completed' && (
+          {/* Only a COMPLETED sale can be corrected, and only when the parent wired a correct path
+              (Sales history → Sell). The customer ledger opens this drawer to VIEW the bill — no
+              correct button there. Reverse + re-enter: cancels the wrong invoice (kept for the
+              record, stock back) and re-rings as a NEW one. A sale WITH RETURNS cannot be voided. */}
+          {sale.status === 'completed' && onCorrectInvoice && (
             <>
               <Divider />
               {sale.hasReturns ? (
@@ -632,11 +673,19 @@ function SaleDetailDrawer({
             </>
           )}
 
-          {/* ── Reprint ──────────────────────────────────────────────────── */}
+          {/* ── Reprint / Save PDF ────────────────────────────────────────── */}
           {canReprint && (
             <>
               <Divider />
               <Group justify="flex-end">
+                <Button
+                  variant="default"
+                  leftSection={<FileDown size={16} />}
+                  loading={printing}
+                  onClick={() => void savePdf()}
+                >
+                  Save PDF
+                </Button>
                 <Button
                   variant="default"
                   leftSection={<Printer size={16} />}
@@ -651,16 +700,18 @@ function SaleDetailDrawer({
         </Stack>
       )}
 
-      <CorrectInvoiceModal
-        sale={sale}
-        opened={correcting}
-        currencySymbol={currencySymbol}
-        onClose={() => setCorrecting(false)}
-        onVoided={(voidedId) => {
-          setCorrecting(false)
-          onCorrectInvoice(voidedId)
-        }}
-      />
+      {onCorrectInvoice && (
+        <CorrectInvoiceModal
+          sale={sale}
+          opened={correcting}
+          currencySymbol={currencySymbol}
+          onClose={() => setCorrecting(false)}
+          onVoided={(voidedId) => {
+            setCorrecting(false)
+            onCorrectInvoice(voidedId)
+          }}
+        />
+      )}
     </Drawer>
   )
 }

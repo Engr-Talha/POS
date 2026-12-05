@@ -281,7 +281,8 @@ const api: PosApi = {
     create: (input) => ipcRenderer.invoke(IPC.returnsCreate, input),
     returnableLines: (input) => ipcRenderer.invoke(IPC.returnsReturnableLines, input),
     list: (input) => ipcRenderer.invoke(IPC.returnsList, input),
-    get: (input) => ipcRenderer.invoke(IPC.returnsGet, input)
+    get: (input) => ipcRenderer.invoke(IPC.returnsGet, input),
+    printInvoice: (input) => ipcRenderer.invoke(IPC.returnsPrintInvoice, input)
   },
 
   // The printer and the cash drawer. `printReceipt` and `printQuotation` BOTH take a SALE ID — the
@@ -291,6 +292,7 @@ const api: PosApi = {
   // documents: main refuses to print a quote as a receipt, or a completed sale as an offer.
   printing: {
     printReceipt: (input) => ipcRenderer.invoke(IPC.printReceipt, input),
+    saveInvoicePdf: (input) => ipcRenderer.invoke(IPC.saveInvoicePdf, input),
     printQuotation: (input) => ipcRenderer.invoke(IPC.printQuotation, input),
     openDrawer: (input) => ipcRenderer.invoke(IPC.printOpenDrawer, input),
     listPrinters: () => ipcRenderer.invoke(IPC.printListPrinters)

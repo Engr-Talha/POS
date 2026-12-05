@@ -27,9 +27,11 @@ import {
   CircleAlert,
   CircleCheck,
   Clock,
+  FileDown,
   Minus,
   PackageCheck,
   PackageX,
+  Printer,
   Receipt,
   ReceiptText,
   Search,
@@ -926,6 +928,62 @@ function SupervisorPinModal({
 // The refund summary — the FROZEN return main gave back, shown after a successful submit.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Print or save the A4 credit note for a return. Main builds the paper from frozen totals. */
+async function printReturnInvoice(
+  returnId: number,
+  mode: 'print' | 'pdf',
+  setBusy: (busy: boolean) => void
+): Promise<void> {
+  setBusy(true)
+  const result = await window.pos.returns.printInvoice({ id: returnId, mode })
+  setBusy(false)
+  if (!result.ok) {
+    notifications.show({
+      color: 'red',
+      title: 'Could not print the credit note',
+      message: result.error.userMessage
+    })
+    return
+  }
+  if (result.data.mode === 'pdf') {
+    if (result.data.savedPath) {
+      notifications.show({
+        color: 'teal',
+        icon: <Printer size={18} />,
+        title: 'Credit note saved as PDF',
+        message:
+          'Saved as a PDF (no A4 printer on this computer, or you chose Save PDF). Open the file to print or email it.'
+      })
+    }
+    return
+  }
+  if (result.data.print?.savedAsPdf) {
+    notifications.show({
+      color: 'teal',
+      icon: <Printer size={18} />,
+      title: 'Credit note saved as PDF',
+      message: 'No A4 printer available — saved as a PDF instead. Open the file to print or email it.'
+    })
+    return
+  }
+  if (result.data.print?.printed) {
+    notifications.show({
+      color: 'teal',
+      icon: <Printer size={18} />,
+      title: 'Credit note printed',
+      message: 'The return invoice was sent to the printer.'
+    })
+  } else {
+    notifications.show({
+      color: 'orange',
+      icon: <TriangleAlert size={18} />,
+      title: 'The credit note did not print',
+      message: result.data.print?.problem ?? 'Check the printer and try again.',
+      autoClose: 7000
+    })
+  }
+}
+
 function RefundSummary({
   detail,
   currencySymbol,
@@ -936,6 +994,7 @@ function RefundSummary({
   onAnother: () => void
 }): React.JSX.Element {
   const money = (value: number): string => formatMoney(value, { symbol: currencySymbol })
+  const [printing, setPrinting] = useState(false)
 
   return (
     <Stack gap="lg" maw={720}>
@@ -998,7 +1057,22 @@ function RefundSummary({
       </Card>
 
       <Group>
-        <Button leftSection={<Undo2 size={16} />} onClick={onAnother}>
+        <Button
+          leftSection={<Printer size={16} />}
+          loading={printing}
+          onClick={() => void printReturnInvoice(detail.id, 'print', setPrinting)}
+        >
+          Print credit note
+        </Button>
+        <Button
+          variant="default"
+          leftSection={<FileDown size={16} />}
+          loading={printing}
+          onClick={() => void printReturnInvoice(detail.id, 'pdf', setPrinting)}
+        >
+          Save PDF
+        </Button>
+        <Button variant="light" leftSection={<Undo2 size={16} />} onClick={onAnother}>
           Process another return
         </Button>
       </Group>
@@ -1245,7 +1319,7 @@ function ReturnsHistory({ currencySymbol }: { currencySymbol: string }): React.J
 // The detail drawer — one return's frozen lines, its reason, and who approved it.
 // ─────────────────────────────────────────────────────────────────────────────
 
-function ReturnDetailDrawer({
+export function ReturnDetailDrawer({
   returnId,
   currencySymbol,
   onClose
@@ -1258,6 +1332,7 @@ function ReturnDetailDrawer({
 
   const [detail, setDetail] = useState<ReturnDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [printing, setPrinting] = useState(false)
 
   const { items: reasons } = useLookupList('refund_reason')
   const reasonLabel = useMemo(
@@ -1384,6 +1459,24 @@ function ReturnDetailDrawer({
             <Divider my={4} />
             <SummaryRow label="Total" value={detail.grandTotal} money={money} strong />
           </Stack>
+
+          <Group>
+            <Button
+              leftSection={<Printer size={16} />}
+              loading={printing}
+              onClick={() => void printReturnInvoice(detail.id, 'print', setPrinting)}
+            >
+              Print credit note
+            </Button>
+            <Button
+              variant="default"
+              leftSection={<FileDown size={16} />}
+              loading={printing}
+              onClick={() => void printReturnInvoice(detail.id, 'pdf', setPrinting)}
+            >
+              Save PDF
+            </Button>
+          </Group>
         </Stack>
       )}
     </Drawer>

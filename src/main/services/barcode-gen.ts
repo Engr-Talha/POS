@@ -1,6 +1,7 @@
 import type { DB } from '../db'
 import type { User } from '@shared/types'
 import { AppError, ErrorCode } from '@shared/result'
+import { canonicalizeEan13, ean13FromPayload12 } from '@shared/barcode'
 import * as audit from './audit'
 import * as settings from './settings'
 import { addBarcode, assertBarcodeAvailable } from './catalog'
@@ -38,11 +39,7 @@ import type { LabelSpec, LabelSheetOptions } from '../printing/label'
 const IN_STORE_PREFIX = '2'
 
 /**
- * THE EAN-13 CHECK DIGIT — standard mod-10.
- *
- * Take the 12 payload digits left-to-right. Weight them 1,3,1,3,… (odd positions ×1, even ×3),
- * sum, and the check digit is whatever makes that sum a multiple of 10. This is the algorithm every
- * scanner in the shop uses to validate a code, so it must match to the digit.
+ * THE EAN-13 CHECK DIGIT — standard mod-10 (shared/barcode.ts is the single source of truth).
  *
  * `payload12` MUST be exactly 12 ASCII digits — this is an internal helper fed by
  * `generateInStoreEan`, not user input, so it throws (a programmer error) rather than returning a
@@ -56,16 +53,7 @@ export function ean13(payload12: string): string {
       `ean13 expects exactly 12 digits, got "${payload12}"`
     )
   }
-
-  let sum = 0
-  for (let i = 0; i < 12; i++) {
-    const digit = payload12.charCodeAt(i) - 48 // '0' === 48; faster and allocation-free
-    // Positions are 1-based in the spec: position 1 (index 0) has weight 1, position 2 weight 3, …
-    sum += i % 2 === 0 ? digit : digit * 3
-  }
-
-  const checkDigit = (10 - (sum % 10)) % 10
-  return payload12 + String(checkDigit)
+  return ean13FromPayload12(payload12)
 }
 
 /**
@@ -265,15 +253,27 @@ export type LabelRequestItem = { productId: number; copies: number }
 export function buildLabelSheet(
   db: DB,
   items: LabelRequestItem[]
-): { specs: LabelSpec[]; options: LabelSheetOptions; skippedNoBarcode: string[] } {
-  const showPrice = settings.get<boolean>(db, 'labels.showPrice', true)
+): {
+  specs: LabelSpec[]
+  options: LabelSheetOptions
+  skippedNoBarcode: string[]
+  /** Empty = save a PDF sheet. Non-empty = silent-print to this system printer (e.g. Zebra_LP2824). */
+  printerName: string
+} {
+  const showPrice = settings.get<boolean>(db, 'labels.showPrice', false)
+  const codeStyle = settings.get<'barcode' | 'qr' | 'both'>(db, 'labels.codeStyle', 'barcode')
+  const printerName = settings.get<string>(db, 'labels.printerName', '').trim()
 
   const options: LabelSheetOptions = {
     perRow: settings.get<number>(db, 'labels.perRow', 3),
     widthMm: settings.get<number>(db, 'labels.widthMm', 63),
     heightMm: settings.get<number>(db, 'labels.heightMm', 30),
     showPrice,
-    currencySymbol: settings.get<string>(db, 'currency.symbol', 'Rs')
+    currencySymbol: settings.get<string>(db, 'currency.symbol', 'Rs'),
+    codeStyle,
+    shopName: settings.get<string>(db, 'shop.name', ''),
+    // A configured label printer ⇒ one sticker per page (Zebra roll). No printer ⇒ A4 PDF sheet.
+    layout: printerName !== '' ? 'roll' : 'sheet'
   }
 
   const specs: LabelSpec[] = []
@@ -297,16 +297,21 @@ export function buildLabelSheet(
       continue
     }
 
+    // Print the SAME digits the till will look up. normalizeBarcode (via addBarcode) already stores
+    // a valid EAN-13 check digit; re-canonicalising here catches any pre-repair row that somehow
+    // still reaches print before migration 0023 has run, so the sticker and the catalogue agree.
+    const barcode = canonicalizeEan13(row.barcode)
+
     const copies = Math.min(100, Math.max(1, Math.trunc(item.copies) || 1))
     for (let i = 0; i < copies; i++) {
       specs.push({
         name: row.name,
-        barcode: row.barcode,
+        barcode,
         sku: row.sku,
         price: showPrice ? row.retail_price : undefined
       })
     }
   }
 
-  return { specs, options, skippedNoBarcode }
+  return { specs, options, skippedNoBarcode, printerName }
 }

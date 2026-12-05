@@ -63,7 +63,15 @@ import log from '../logger'
  * These are hardware safety valves, not business rules, which is why they are not in the settings
  * registry. If a shop ever turns out to have a printer slower than 20s, they become settings.
  */
+/** Silent jobs to a named printer should finish quickly. */
 const PRINT_TIMEOUT_MS = 20_000
+/** The OS print dialog waits for a human — do not kill it after 20 seconds. */
+const PRINT_DIALOG_TIMEOUT_MS = 5 * 60_000
+
+/** Zebra / Eltron label printers — they cannot print an A4 invoice via Chromium. */
+export function looksLikeLabelPrinter(name: string): boolean {
+  return /zebra|eltron|lp[\s_-]?28|zd\d|zt\d|gk\d|gx\d|zdesigner|label/i.test(name)
+}
 const DRAWER_TIMEOUT_MS = 5_000
 
 /** `printer.copies` is 1–5 in the registry. A hand-edited settings row is not to be trusted. */
@@ -185,7 +193,7 @@ export async function printReceipt(
       copies: 0,
       printerName,
       problem:
-        'The sale is saved, but the receipt did not print. Check the printer is switched on, has paper, and is connected — then print it again.'
+        'The sale is saved, but the receipt did not print. Pick your receipt printer in Settings → Printer (not the Zebra label printer), or leave it blank and choose a printer in the print window — then try again.'
     }
   }
 }
@@ -229,7 +237,7 @@ export async function printQuotation(
       copies: 0,
       printerName,
       problem:
-        'The quotation is saved, but it did not print. Check the printer is switched on, has paper, and is connected — then print it again from the Quotations list.'
+        'The quotation is saved, but it did not print. Pick a printer in Settings → Printer, or leave it blank and choose one in the print window — then try again from the Quotations list.'
     }
   }
 }
@@ -243,19 +251,71 @@ export async function printQuotation(
  *
  * This is the A4 branch of the format switch (`invoice.printFormat`): 'a4' prints this, 'thermal' prints
  * the slip. renderInvoiceA4Html builds the HTML; the existing printHtml() puts it on paper.
+ *
+ * ── WHEN THE ONLY PRINTER IS A ZEBRA ─────────────────────────────────────────────────────────────
+ *
+ * Chromium print to a label printer fails with "Invalid printer settings" (see main.log). We detect
+ * that case UP FRONT and return `suggestSavePdf` so the IPC layer can open a Save PDF dialog instead
+ * of showing a useless error. The Zebra stays for barcode labels (EPL raw) only.
  */
 export async function printInvoiceA4(
   data: InvoiceA4Data,
   invoiceOpts: InvoiceA4Options,
   options: PrintReceiptOptions
-): Promise<PrintOutcome> {
+): Promise<PrintOutcome & { suggestSavePdf?: boolean }> {
   const copies = clampCopies(options.copies)
-  const deviceName = options.printerName.trim()
+  let deviceName = options.printerName.trim()
+
+  // Never send an A4 invoice to a label printer — that is the "Invalid printer settings" failure.
+  if (deviceName !== '' && looksLikeLabelPrinter(deviceName)) {
+    log.warn(
+      `[printer] A4 ${data.kind} ${data.number}: refusing label printer "${deviceName}" — suggest PDF`
+    )
+    return {
+      printed: false,
+      copies: 0,
+      printerName: deviceName,
+      problem:
+        'That printer is for barcode labels only. Saving a PDF instead so you can print the invoice from Preview, or email it.',
+      suggestSavePdf: true
+    }
+  }
+
+  // No office printer configured: look at what the OS has. If there is nothing but a Zebra (or
+  // nothing at all), Chromium print fails with "Invalid printer settings" — skip straight to PDF.
+  if (deviceName === '') {
+    const devices = await listPrinters()
+    const office = devices.filter(
+      (p) => !looksLikeLabelPrinter(p.name) && !looksLikeLabelPrinter(p.displayName)
+    )
+    if (office.length === 0) {
+      log.warn(
+        `[printer] A4 ${data.kind} ${data.number}: no office printer on this Mac — suggest PDF`
+      )
+      return {
+        printed: false,
+        copies: 0,
+        printerName: null,
+        problem:
+          'No A4/office printer is set up on this computer (the Zebra is for labels only). Saving a PDF instead — open it and print from there, or email it.',
+        suggestSavePdf: true
+      }
+    }
+    // Prefer the first office printer for a silent job when the shop left Settings blank.
+    deviceName = office[0]!.name
+  }
+
   const printerName = deviceName === '' ? null : deviceName
 
   try {
     const html = renderInvoiceA4Html(data, invoiceOpts)
-    await printHtml(html, { deviceName, copies })
+    // A4 office printers reject Chromium's `margins: none` with "Invalid printer settings"
+    // (that option is for thermal rolls). Use default margins + letterhead shading.
+    await printHtml(html, {
+      deviceName,
+      copies,
+      paper: 'a4'
+    })
 
     log.info(
       `[printer] A4 ${data.kind} invoice ${data.number} printed x${copies} on ` +
@@ -267,12 +327,30 @@ export async function printInvoiceA4(
     const technical = error instanceof Error ? error.message : String(error)
     log.error(`[printer] A4 ${data.kind} invoice ${data.number} DID NOT PRINT: ${technical}`)
 
+    // Retry once without a forced deviceName — lets Chromium use the system default (HP is
+    // default on this Mac). Name mismatch / stale queue is a common "Invalid printer settings".
+    if (/invalid printer settings/i.test(technical) && deviceName !== '') {
+      try {
+        const html = renderInvoiceA4Html(data, invoiceOpts)
+        await printHtml(html, { deviceName: '', copies, paper: 'a4' })
+        log.info(
+          `[printer] A4 ${data.kind} invoice ${data.number} printed x${copies} via system default (retry after Invalid printer settings on "${deviceName}")`
+        )
+        return { printed: true, copies, printerName: null, problem: null }
+      } catch (retryError) {
+        const retryTechnical =
+          retryError instanceof Error ? retryError.message : String(retryError)
+        log.error(`[printer] A4 retry also failed: ${retryTechnical}`)
+      }
+    }
+
     return {
       printed: false,
       copies: 0,
       printerName,
       problem:
-        'The invoice did not print. Check the printer is switched on, has paper, and is connected — then print it again.'
+        'The invoice did not print. Check the HP/office printer is on and selected in Settings → Printer — or tap Save PDF.',
+      suggestSavePdf: true
     }
   }
 }
@@ -295,16 +373,33 @@ export async function invoiceA4ToPdfBuffer(
  */
 async function printHtml(
   html: string,
-  options: { deviceName: string; copies: number }
+  options: {
+    deviceName: string
+    copies: number
+    /** Custom page size in millimetres — used for roll label stock (Zebra). Omit for receipts. */
+    pageSizeMm?: { widthMm: number; heightMm: number }
+    /**
+     * 'thermal' (default) — margins none, no background (till roll).
+     * 'a4' — default margins + background. HP/LaserJet drivers reject `margins: none` with
+     * "Invalid printer settings".
+     */
+    paper?: 'thermal' | 'a4'
+  }
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'pos-receipt-'))
   const file = join(dir, 'receipt.html')
   writeFileSync(file, html, 'utf8')
 
+  const paper = options.paper ?? 'thermal'
+  // Named printer → silent (hidden window). No name → OS dialog needs a VISIBLE window.
+  const silent = options.deviceName !== ''
+
   const window = new BrowserWindow({
-    show: false,
+    show: !silent,
+    width: silent ? 400 : 820,
+    height: silent ? 300 : 1100,
+    title: 'Print',
     webPreferences: {
-      // A receipt is markup. It has no business running code, so it is not given the chance.
       javascript: false,
       contextIsolation: true,
       nodeIntegration: false,
@@ -313,21 +408,42 @@ async function printHtml(
   })
 
   try {
-    // loadFile — NOT loadURL('data:...'), which breaks on large HTML and prints a blank receipt.
-    // (Trap #11.)
+    // loadFile — NOT loadURL('data:...') (trap #11).
     await window.loadFile(file)
 
+    // Electron: microns for custom sizes, or a named size like 'A4'.
+    const pageSize = options.pageSizeMm
+      ? {
+          width: Math.round(options.pageSizeMm.widthMm * 1000),
+          height: Math.round(options.pageSizeMm.heightMm * 1000)
+        }
+      : paper === 'a4'
+        ? 'A4'
+        : undefined
+
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error(`the printer did not respond within ${PRINT_TIMEOUT_MS}ms`))
-      }, PRINT_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => {
+          reject(
+            new Error(
+              silent
+                ? `the printer did not respond within ${PRINT_TIMEOUT_MS}ms`
+                : 'the print window was left open too long — try again'
+            )
+          )
+        },
+        silent ? PRINT_TIMEOUT_MS : PRINT_DIALOG_TIMEOUT_MS
+      )
 
       window.webContents.print(
         {
-          silent: true, // the cashier never sees a print dialog — their hands are on the scanner
-          printBackground: false, // a thermal head has exactly one colour: burnt
-          margins: { marginType: 'none' }, // the paper IS the margin; the layout is measured in mm
+          silent,
+          printBackground: paper === 'a4',
+          // Thermal rolls measure margins in HTML. A4 office drivers (HP LaserJet) reject
+          // marginType 'none' → "Invalid printer settings".
+          margins: paper === 'a4' ? { marginType: 'default' } : { marginType: 'none' },
           copies: options.copies,
+          ...(pageSize ? { pageSize } : {}),
           ...(options.deviceName === '' ? {} : { deviceName: options.deviceName })
         },
         (success, failureReason) => {
@@ -340,6 +456,48 @@ async function printHtml(
   } finally {
     if (!window.isDestroyed()) window.destroy()
     rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * PRINT LABELS to a Zebra (or any EPL) printer as RAW EPL2.
+ *
+ * CUPS PDF→EPL on an LP2824 leaves jobs stuck at `processing-to-stop-point` and nothing comes off the
+ * roll — that is why HTML/PDF silent-print was abandoned for labels. EPL2 with a `GW` QR bitmap is
+ * what the firmware actually prints. THROWS with a cashier-readable AppError on failure.
+ */
+export async function printLabelsEpl(
+  eplJob: Buffer,
+  deviceName: string
+): Promise<void> {
+  const name = deviceName.trim()
+  if (name === '') {
+    throw new AppError(
+      ErrorCode.VALIDATION,
+      'No label printer is set. Pick one in Settings → Printer, drawer & scanner (Label printer), or leave it blank to save a PDF instead.',
+      'labels.printerName is empty'
+    )
+  }
+  if (eplJob.length === 0) {
+    throw new AppError(
+      ErrorCode.VALIDATION,
+      'There is nothing to print on the label.',
+      'empty EPL job'
+    )
+  }
+
+  try {
+    await sendRaw(eplJob, name)
+    log.info(`[printer] labels (EPL ${eplJob.length} bytes) sent to ${name}`)
+  } catch (error) {
+    if (error instanceof AppError) throw error
+    const technical = error instanceof Error ? error.message : String(error)
+    log.error(`[printer] labels DID NOT PRINT on ${name}: ${technical}`)
+    throw new AppError(
+      ErrorCode.UNKNOWN,
+      `The labels did not print on ${name}. Check the printer is on, has labels loaded, and that its name in Settings matches exactly (System Settings → Printers).`,
+      technical
+    )
   }
 }
 
@@ -505,12 +663,16 @@ async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
 }
 
 /** execFile, promisified, with a timeout — a hung spooler must not hang the till. */
-function run(command: string, args: readonly string[]): Promise<void> {
+function run(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number = DRAWER_TIMEOUT_MS
+): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(
       command,
       [...args],
-      { timeout: DRAWER_TIMEOUT_MS, windowsHide: true },
+      { timeout: timeoutMs, windowsHide: true },
       (error, _stdout, stderr) => {
         if (error) {
           reject(new Error(`${command} failed: ${stderr.trim() || error.message}`))

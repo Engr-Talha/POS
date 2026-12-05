@@ -164,6 +164,30 @@ export function marginBp(costPrice: number, priceMinor: number): number | null {
   return Math.round(((priceMinor - costMinor) * BASIS_POINTS) / priceMinor)
 }
 
+/**
+ * Inverse of markupBp: the exclusive selling price (2-dp minor) that yields this markup on cost.
+ * Used by the product form's Profit % box.
+ */
+export function priceFromMarkupBp(costPrice: number, markupBpValue: number): number {
+  assertInteger(costPrice, 'cost price')
+  assertInteger(markupBpValue, 'markup')
+  const costMinor = costToPriceMinor(costPrice)
+  return Math.max(0, Math.round((costMinor * (BASIS_POINTS + markupBpValue)) / BASIS_POINTS))
+}
+
+/**
+ * Inverse of marginBp: the exclusive selling price whose profit-share of itself is this margin.
+ * 100% margin is impossible (price would be infinite) — clamped just under. Used by Margin %.
+ */
+export function priceFromMarginBp(costPrice: number, marginBpValue: number): number {
+  assertInteger(costPrice, 'cost price')
+  assertInteger(marginBpValue, 'margin')
+  const costMinor = costToPriceMinor(costPrice)
+  const safeBp = Math.min(marginBpValue, BASIS_POINTS - 1)
+  if (BASIS_POINTS - safeBp <= 0) return costMinor
+  return Math.max(0, Math.round((costMinor * BASIS_POINTS) / (BASIS_POINTS - safeBp)))
+}
+
 /** One price, shown both ways — which is what the product form puts side by side. */
 export type PriceView = {
   /** 2-dp money, before tax. */
@@ -289,7 +313,7 @@ export function create(db: DB, actor: User, raw: CreateInput, now = new Date()):
            sku, name, name_other_lang,
            department_id, category_id, sub_category_id, brand_id, location_id, favourite_group_id,
            sale_uom_id, size_volume,
-           cost_price, retail_price, wholesale_price,
+           cost_price, list_supplier_price, list_discount_bp, retail_price, wholesale_price,
            tax_rate_bp, price_entry_mode, is_tax_exempt,
            item_type, track_batches, track_serials, is_weighted,
            min_stock_m, image_path,
@@ -299,7 +323,7 @@ export function create(db: DB, actor: User, raw: CreateInput, now = new Date()):
            @sku, @name, @nameOtherLang,
            @departmentId, @categoryId, @subCategoryId, @brandId, @locationId, @favouriteGroupId,
            @saleUomId, @sizeVolume,
-           @costPrice, @retailPrice, @wholesalePrice,
+           @costPrice, @listSupplierPrice, @listDiscountBp, @retailPrice, @wholesalePrice,
            @taxRateBp, @priceEntryMode, @isTaxExempt,
            @itemType, @trackBatches, @trackSerials, @isWeighted,
            @minStockM, @imagePath,
@@ -320,6 +344,8 @@ export function create(db: DB, actor: User, raw: CreateInput, now = new Date()):
         saleUomId: input.saleUomId,
         sizeVolume: input.sizeVolume ?? null,
         costPrice: input.costPrice,
+        listSupplierPrice: input.listSupplierPrice,
+        listDiscountBp: input.listDiscountBp,
         retailPrice: input.retailPrice,
         wholesalePrice: input.wholesalePrice,
         taxRateBp: input.taxRateBp,
@@ -530,19 +556,12 @@ const UPDATABLE: Record<string, string> = {
   favouriteGroupId: 'favourite_group_id',
   saleUomId: 'sale_uom_id',
   sizeVolume: 'size_volume',
-  // costPrice is DELIBERATELY NOT HERE.
-  //
-  // cost_price is the WEIGHTED AVERAGE of stock_movements.unit_cost — it is DERIVED STATE, exactly
-  // like stock on hand, and derived state is never directly writable (CLAUDE.md §4).
-  //
-  // It used to be updatable, and the product form sent it on every save (it auto-derives a cost from
-  // the SUPPLIER PRICE → DISCOUNT → PACK chain as you type). So typing a new supplier price silently
-  // rewrote the average cost of stock ALREADY ON THE SHELF — with no stock movement and no journal.
-  // The GL kept saying the inventory was worth Rs 1,000 while the stock valuation report started
-  // saying Rs 1,500, and the trial balance still balanced, so nothing anywhere caught it.
-  //
-  // A cost correction is a BUSINESS EVENT, not a field edit. It goes through stock.adjust(), which
-  // posts a movement and a balanced journal, so the books and the shelf can never drift apart.
+  // costPrice is ONLY for the first-time set (stored cost still 0). products.update() refuses it
+  // once cost_price > 0 — after that it is the weighted average of stock_movements.unit_cost and a
+  // correction must go through stock.adjust() with a movement + journal (CLAUDE.md §4).
+  costPrice: 'cost_price',
+  listSupplierPrice: 'list_supplier_price',
+  listDiscountBp: 'list_discount_bp',
   retailPrice: 'retail_price',
   wholesalePrice: 'wholesale_price',
   taxRateBp: 'tax_rate_bp',
@@ -580,6 +599,22 @@ const PRICE_FIELDS = ['costPrice', 'retailPrice', 'wholesalePrice'] as const
 export function update(db: DB, actor: User, raw: UpdateInput, now = new Date()): ProductDetail {
   const input = parseOrThrow(UpdateProductInput, raw, 'product.update')
   const before = toProduct(getProductRow(db, input.id))
+
+  // Catalogue cost is editable only while there are ZERO stock movements. The moment anything has
+  // been received/adjusted, cost_price is the movement average and typing over it would revalue
+  // stock with no journal. (A never-purchased item stuck at a wrong typed cost must still be fixable.)
+  if (
+    'costPrice' in input &&
+    input.costPrice !== undefined &&
+    input.costPrice !== before.costPrice &&
+    !catalogueCostIsEditable(db, before.id)
+  ) {
+    throw new AppError(
+      ErrorCode.VALIDATION,
+      'Unit cost is what you actually paid — change it with a stock adjustment or a purchase, not by typing over it here.',
+      `refused costPrice write on product ${before.id}: stored=${before.costPrice} attempted=${input.costPrice}`
+    )
+  }
 
   // The keys the form ACTUALLY sent. `in`, not a truthiness test: `false`, `0` and `null` are all
   // real, intentional values that a truthiness test would throw away.
@@ -693,8 +728,18 @@ export function getById(db: DB, id: number): ProductDetail {
     packs: catalog.listPacks(db, id),
     suppliers: catalog.listSuppliersForProduct(db, id),
     batches: listBatches(db, id),
-    stock: stock.stockLevel(db, id)
+    stock: stock.stockLevel(db, id),
+    costEditable: catalogueCostIsEditable(db, id)
   }
+}
+
+/** No movements yet → the form may still set a catalogue unit cost (same as create). */
+function catalogueCostIsEditable(db: DB, productId: number): boolean {
+  const n = db
+    .prepare('SELECT COUNT(*) FROM stock_movements WHERE product_id = ?')
+    .pluck()
+    .get(productId) as number
+  return n === 0
 }
 
 /** Throws if the stock code is unknown. Use findBySku when "not there" is an expected answer. */
@@ -986,6 +1031,8 @@ type ProductRow = {
   sale_uom_id: number
   size_volume: string | null
   cost_price: number
+  list_supplier_price: number
+  list_discount_bp: number
   retail_price: number
   wholesale_price: number
   tax_rate_bp: number
@@ -1051,6 +1098,8 @@ function toProduct(row: ProductRow): Product {
     saleUomId: row.sale_uom_id,
     sizeVolume: row.size_volume,
     costPrice: row.cost_price,
+    listSupplierPrice: row.list_supplier_price,
+    listDiscountBp: row.list_discount_bp,
     retailPrice: row.retail_price,
     wholesalePrice: row.wholesale_price,
     taxRateBp: row.tax_rate_bp,

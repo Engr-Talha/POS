@@ -450,14 +450,11 @@ export const SETTINGS: SettingDef[] = [
   {
     key: 'catalog.returnToListAfterSave',
     type: 'boolean',
-    // Two shops genuinely want opposite things here, which is exactly what makes it a setting
-    // (CLAUDE.md §4). Setting a shop up for the first time, you save an item and immediately want its
-    // barcodes and its opening stock — so the form STAYS OPEN. Once the shop is running and you are
-    // fixing one price on one item, staying on the form means an extra click every single time, and a
-    // real shop asked for it to go back. Default false keeps the setup flow that already worked.
+    // Kept in the registry so existing DBs still validate, but Save always stays on the item now —
+    // leaving the form after Save felt like the typed prices were thrown away. Prefer Back to items.
     default: false,
     label: 'Go back to the item list after saving an item',
-    help: 'Off: the item stays open so you can add its barcodes and opening stock straight away.',
+    help: 'No longer used — Save always keeps the item open. Use Back to items when you are done.',
     group: 'stock'
   },
   {
@@ -518,7 +515,14 @@ export const SETTINGS: SettingDef[] = [
       { value: '80mm', label: '80 mm' }
     ]
   },
-  { key: 'printer.name', type: 'text', default: '', label: 'Receipt printer', help: 'Leave blank to use the system default.', group: 'hardware' },
+  {
+    key: 'printer.name',
+    type: 'text',
+    default: '',
+    label: 'Receipt / invoice printer',
+    help: 'Picked from printers your computer already knows. Use an A4/office or receipt printer — not the Zebra (that goes in Label printer). Leave blank to choose each time in the print window.',
+    group: 'hardware'
+  },
   { key: 'printer.copies', type: 'number', default: 1, label: 'Receipt copies', group: 'hardware', min: 1, max: 5 },
   { key: 'drawer.enabled', type: 'boolean', default: true, label: 'Open the cash drawer on a cash sale', group: 'hardware' },
   {
@@ -595,9 +599,30 @@ export const SETTINGS: SettingDef[] = [
   {
     key: 'labels.showPrice',
     type: 'boolean',
-    default: true,
+    default: false,
     label: 'Print the price on the label',
-    help: 'Show the item’s retail price on each printed label.',
+    help: 'Off by default — shelf stickers show shop name, product, barcode and code only. Turn on if you also want the retail price.',
+    group: 'hardware'
+  },
+  {
+    key: 'labels.codeStyle',
+    type: 'select',
+    default: 'barcode',
+    label: 'What to print on each label',
+    help: 'Barcode = the familiar bars (matches typical shelf stickers). QR = a square code (drawn as graphics so a Zebra LP2824 can print it). Both = bars + QR side by side.',
+    group: 'hardware',
+    options: [
+      { value: 'barcode', label: 'Barcode only' },
+      { value: 'qr', label: 'QR only' },
+      { value: 'both', label: 'Barcode and QR' }
+    ]
+  },
+  {
+    key: 'labels.printerName',
+    type: 'text',
+    default: '',
+    label: 'Label printer',
+    help: 'Picked from printers your computer already knows (Zebra LP2824 and similar). Leave blank to save labels as a PDF instead. For a Zebra roll set Labels across = 1 and size to your sticker (often 50×25 mm).',
     group: 'hardware'
   },
 

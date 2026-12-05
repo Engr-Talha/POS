@@ -183,26 +183,22 @@ describe('printReceipt — the sale is ALREADY in the books', () => {
     expect(loadFileMock.mock.calls[0]![0]).toMatch(/\.html$/)
   })
 
-  it('prints silently, with no page margins and no background — it is thermal paper', async () => {
+  it('shows the OS print dialog when no printer is named (so any printer can be picked)', async () => {
     await printReceipt(sampleReceipt(), options)
 
     const printOptions = printMock.mock.calls[0]![0] as Record<string, unknown>
-    expect(printOptions['silent']).toBe(true) // the cashier's hands are on the scanner, not a dialog
-    expect(printOptions['printBackground']).toBe(false) // a thermal head has one colour: burnt
-    expect(printOptions['margins']).toEqual({ marginType: 'none' }) // the paper IS the margin
-  })
-
-  it('uses the system default printer when no printer is named, rather than inventing one', async () => {
-    await printReceipt(sampleReceipt(), options)
-
-    const printOptions = printMock.mock.calls[0]![0] as Record<string, unknown>
+    expect(printOptions['silent']).toBe(false) // blank Settings → dialog, not a failed silent job
+    expect(printOptions['printBackground']).toBe(false) // thermal receipt path
+    expect(printOptions['margins']).toEqual({ marginType: 'none' })
     expect(printOptions).not.toHaveProperty('deviceName')
   })
 
-  it('sends the job to the named printer when the shop has one set', async () => {
+  it('prints silently to the named printer when the shop has one set', async () => {
     await printReceipt(sampleReceipt(), { ...options, printerName: 'EPSON TM-T82' })
 
     const printOptions = printMock.mock.calls[0]![0] as Record<string, unknown>
+    expect(printOptions['silent']).toBe(true) // till speed — no dialog mid-sale
+    expect(printOptions['printBackground']).toBe(false) // thermal: one colour
     expect(printOptions['deviceName']).toBe('EPSON TM-T82')
   })
 
@@ -216,7 +212,7 @@ describe('printReceipt — the sale is ALREADY in the books', () => {
 
     expect(outcome.printed).toBe(false)
     expect(outcome.problem).toMatch(/sale is saved/i) // the FIRST thing the cashier must be told
-    expect(outcome.problem).toMatch(/paper/i) // and then what to go and do about it
+    expect(outcome.problem).toMatch(/Settings/i) // and then what to go and do about it
   })
 
   /** SOMEBODY UNPLUGGED IT. Same answer. */

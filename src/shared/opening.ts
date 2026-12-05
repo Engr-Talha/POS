@@ -249,8 +249,20 @@ export const UpdateCustomerInput = z.object({
 export const CustomerListInput = z.object({
   page: z.number().int().positive().optional(),
   pageSize: z.number().int().positive().max(200).optional(),
-  /** Matches name or phone. */
+  /**
+   * Matches NAME or PHONE. Kept for the till / pickers that type one box. The Customers screen uses
+   * the dedicated `name` / `phone` fields below so each column can be filtered on its own.
+   */
   search: z.string().trim().max(100).optional(),
+  /** Matches name only (Customers screen filter). */
+  name: z.string().trim().max(100).optional(),
+  /** Matches phone only (Customers screen filter). */
+  phone: z.string().trim().max(100).optional(),
+  /**
+   * lookups('customer_type') ids. Empty / omitted = every type. When set, only those types (and never
+   * a customer with no type). Checkboxes on the Customers screen — never a hardcoded list.
+   */
+  typeLookupIds: z.array(LookupId).max(50).optional(),
   includeInactive: z.boolean().optional()
 })
 

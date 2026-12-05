@@ -158,7 +158,14 @@ describe('label rendering — scannable and print-safe', () => {
     const code = barcodeGen.ean13('200000000012')
     const html = renderLabelSheetHtml(
       [{ name: 'A Very Long Product Name That Must Wrap And Not Push The Bars Out', barcode: code, price: 12_345, sku: 'X-1' }],
-      { perRow: 3, widthMm: 63, heightMm: 30, showPrice: true, currencySymbol: 'Rs' }
+      {
+        perRow: 3,
+        widthMm: 63,
+        heightMm: 30,
+        showPrice: true,
+        currencySymbol: 'Rs',
+        codeStyle: 'barcode'
+      }
     )
 
     // The bar modules: an EAN-13 is 95 modules; the SVG draws a rect per dark run, so there are many.
@@ -173,6 +180,50 @@ describe('label rendering — scannable and print-safe', () => {
     const withoutSvgNs = html.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')
     expect(/box-shadow\s*:/.test(html)).toBe(false)
     expect(/https?:\/\//.test(withoutSvgNs)).toBe(false)
+  })
+
+  it('draws a QR (as graphics) alongside the bars when codeStyle is both', () => {
+    const code = barcodeGen.ean13('200000000012')
+    const html = renderLabelSheetHtml(
+      [{ name: 'Battery', barcode: code, price: 19_900, sku: '5C' }],
+      {
+        perRow: 1,
+        widthMm: 50,
+        heightMm: 25,
+        showPrice: true,
+        currencySymbol: 'Rs',
+        codeStyle: 'both',
+        layout: 'roll'
+      }
+    )
+
+    expect(html).toContain('class="qr"')
+    expect(html).toContain('class="bars"')
+    expect(html).toContain(`size: 50mm 25mm`) // roll @page for Zebra
+    expect(/box-shadow\s*:/.test(html)).toBe(false)
+  })
+
+  it('matches the sample shelf sticker: shop, name, Code 128, no price', () => {
+    const html = renderLabelSheetHtml(
+      [{ name: 'Y91 BF3 BATTERY FIX', barcode: 'F0104006', price: 99_00 }],
+      {
+        perRow: 1,
+        widthMm: 50,
+        heightMm: 25,
+        showPrice: false,
+        currencySymbol: 'PKR',
+        codeStyle: 'barcode',
+        layout: 'roll',
+        shopName: 'F.T.RIAZ TRADERSS'
+      }
+    )
+
+    expect(html).toContain('F.T.RIAZ TRADERSS')
+    expect(html).toContain('Y91 BF3 BATTERY FIX')
+    expect(html).toContain('F0104006')
+    expect(html).toContain('class="bars"')
+    expect(html).not.toContain('99.00')
+    expect(html).not.toContain('class="price"')
   })
 
   it('encodes a valid code into exactly 95 modules', () => {

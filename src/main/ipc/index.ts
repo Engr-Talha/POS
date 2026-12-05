@@ -38,8 +38,10 @@ import {
   OutstandingCreditInput,
   OpenDrawerInput,
   PrintReceiptInput,
+  SaveInvoicePdfInput,
   PrintQuotationInput,
   PurchasePrintInvoiceInput,
+  ReturnPrintInvoiceInput,
   ReturnableLinesInput,
   ReturnablePurchaseLinesInput,
   CustomerDeactivateInput,
@@ -62,6 +64,7 @@ import {
   type CompleteSaleResponse,
   type PrintOutcome,
   type PurchasePrintOutcome,
+  type ReturnPrintOutcome,
   type DrawerOutcome,
   type PrinterInfo,
   type CustomerWithBalance
@@ -221,6 +224,7 @@ import * as productTemplateService from '../services/product-template'
 import * as productImportService from '../services/product-import'
 import * as barcodeGenService from '../services/barcode-gen'
 import { renderLabelSheetPdf } from '../printing/label'
+import { renderLabelsEpl } from '../printing/epl-label'
 import * as salesService from '../services/sales'
 import * as returnsService from '../services/returns'
 import * as purchaseReturnsService from '../services/purchase-returns'
@@ -237,6 +241,7 @@ import { reportToPdfBuffer } from '../services/reports-pdf'
 import {
   invoiceA4FromReceipt,
   invoiceA4FromPurchase,
+  invoiceA4FromReturn,
   type InvoiceA4Options
 } from '../printing/invoice-a4'
 import log from '../logger'
@@ -522,6 +527,43 @@ function invoicePrintFormat(db: ReturnType<typeof getDb>): 'a4' | 'thermal' {
  * `receiptFor()` is what stamps a reprint DUPLICATE and writes the `sale.reprint` audit row — so the
  * paper and the log are produced by the same call, and a receipt cannot be reprinted without a trace.
  */
+/**
+ * When A4 print cannot run (only a Zebra on the Mac), open Save PDF automatically so the cashier
+ * still gets the document — no dead-end "Invalid printer settings" toast.
+ */
+async function saveInvoicePdfFallback(
+  data: ReturnType<typeof invoiceA4FromReceipt>,
+  opts: InvoiceA4Options,
+  kindLabel: string
+): Promise<PrintOutcome> {
+  const day = new Date()
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  const dateStr = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`
+  const safeNumber = data.number.replace(/[\\/:*?"<>|]/g, ' ')
+  const savedPath = await saveReportFile(
+    `${kindLabel} ${safeNumber} - ${dateStr}.pdf`,
+    { name: 'PDF file', extensions: ['pdf'] },
+    () => printer.invoiceA4ToPdfBuffer(data, opts)
+  )
+  if (savedPath) {
+    log.info(`[printer] ${kindLabel} ${data.number} saved as PDF (no office printer): ${savedPath}`)
+    return {
+      printed: true,
+      copies: 0,
+      printerName: null,
+      problem: null,
+      savedAsPdf: savedPath
+    }
+  }
+  // They closed the save dialog — not an error, just nothing printed.
+  return {
+    printed: false,
+    copies: 0,
+    printerName: null,
+    problem: 'No PDF was saved. Tap Save PDF when you want the file, or plug in an A4 printer.'
+  }
+}
+
 async function printSaleReceipt(
   db: ReturnType<typeof getDb>,
   actor: Parameters<typeof salesService.receiptFor>[1],
@@ -534,11 +576,13 @@ async function printSaleReceipt(
     // the narrow till slip, entirely unchanged. The A4 invoice reuses the SAME frozen figures the receipt
     // carries — invoiceA4FromReceipt is a shape adapter, not a recompute.
     if (invoicePrintFormat(db) === 'a4') {
-      return await printer.printInvoiceA4(
-        invoiceA4FromReceipt(receipt),
-        invoiceA4Options(db),
-        printOptions(db)
-      )
+      const data = invoiceA4FromReceipt(receipt)
+      const opts = invoiceA4Options(db)
+      const outcome = await printer.printInvoiceA4(data, opts, printOptions(db))
+      if (!outcome.printed && outcome.suggestSavePdf) {
+        return saveInvoicePdfFallback(data, opts, 'Invoice')
+      }
+      return outcome
     }
     return await printer.printReceipt(receipt, printOptions(db))
   } catch (error) {
@@ -1068,14 +1112,24 @@ export function registerIpcHandlers(): void {
     session.requirePermissionOf('product.manage')
     // NO assertWritable — printing labels is an export, and an expired shop may still print. (§6)
 
-    const { specs, options, skippedNoBarcode } = barcodeGenService.buildLabelSheet(
+    const { specs, options, skippedNoBarcode, printerName } = barcodeGenService.buildLabelSheet(
       getDb(),
       input.items
     )
 
     // Nothing to print — every chosen item lacked a barcode. Say so; do not spool a blank sheet.
     if (specs.length === 0) {
-      return { printedCount: 0, skippedNoBarcode, path: null }
+      return { printedCount: 0, skippedNoBarcode, path: null, printerName: null }
+    }
+
+    // Label printer configured (e.g. Zebra_LP2824) → RAW EPL2 (bars + QR graphic). PDF through CUPS
+    // leaves LP2824 jobs stuck; native EPL is what actually peels off the roll.
+    // No printer → save an A4 PDF sheet (same as before).
+    if (printerName !== '') {
+      const epl = renderLabelsEpl(specs, options)
+      await printer.printLabelsEpl(epl, printerName)
+      log.info(`[labels] printed ${specs.length} label(s) on ${printerName}`)
+      return { printedCount: specs.length, skippedNoBarcode, path: null, printerName }
     }
 
     const path = await saveReportFile(
@@ -1084,8 +1138,8 @@ export function registerIpcHandlers(): void {
       () => renderLabelSheetPdf(specs, options)
     )
 
-    if (path) log.info(`[labels] printed ${specs.length} label(s) to ${path}`)
-    return { printedCount: specs.length, skippedNoBarcode, path }
+    if (path) log.info(`[labels] saved ${specs.length} label(s) to ${path}`)
+    return { printedCount: specs.length, skippedNoBarcode, path, printerName: null }
   })
 
   // ── Alternate packings ────────────────────────────────────────────────────
@@ -1847,6 +1901,13 @@ export function registerIpcHandlers(): void {
       }
 
       const print = await printer.printInvoiceA4(data, opts, printOptions(db))
+      if (!print.printed && print.suggestSavePdf) {
+        const fallback = await saveInvoicePdfFallback(data, opts, 'Purchase invoice')
+        if (fallback.savedAsPdf) {
+          return { mode: 'pdf', print: null, savedPath: fallback.savedAsPdf }
+        }
+        return { mode: 'print', print: fallback, savedPath: null }
+      }
       return { mode: 'print', print, savedPath: null }
     }
   )
@@ -2185,14 +2246,28 @@ export function registerIpcHandlers(): void {
       // 2. and 3. Hardware. FROM HERE NOTHING MAY THROW — the sale is in the books.
       // Honour the shop's default print format: 'a4' (default) prints the full-page letterhead invoice,
       // 'thermal' the till slip. Both reuse the SAME frozen receipt figures; neither can fail the sale.
-      const print =
-        invoicePrintFormat(db) === 'a4'
-          ? await printer.printInvoiceA4(
-              invoiceA4FromReceipt(result.receipt),
-              invoiceA4Options(db),
-              printOptions(db)
-            )
-          : await printer.printReceipt(result.receipt, printOptions(db))
+      //
+      // If the only USB printer is a Zebra, A4 Chromium print fails with "Invalid printer settings".
+      // Do NOT pop a Save PDF dialog mid-sale (cashier is still serving) — tell them to open the sale
+      // and tap Save PDF. Reprint paths auto-open the save dialog.
+      let print: PrintOutcome
+      if (invoicePrintFormat(db) === 'a4') {
+        const a4 = await printer.printInvoiceA4(
+          invoiceA4FromReceipt(result.receipt),
+          invoiceA4Options(db),
+          printOptions(db)
+        )
+        print =
+          !a4.printed && a4.suggestSavePdf
+            ? {
+                ...a4,
+                problem:
+                  'Sale saved. No A4 printer on this computer (Zebra is for labels only) — open this sale and tap Save PDF for the invoice.'
+              }
+            : a4
+      } else {
+        print = await printer.printReceipt(result.receipt, printOptions(db))
+      }
       const drawer = await kickDrawerForSale(db, result.sale)
 
       return { sale: result.sale, journalId: result.journalId, print, drawer }
@@ -2332,6 +2407,52 @@ export function registerIpcHandlers(): void {
     return returnsService.getReturn(getDb(), input)
   })
 
+  /**
+   * PRINT OR SAVE THE A4 CREDIT NOTE for a customer return.
+   *
+   * Takes a RETURN ID — main reads the frozen return and builds the paper. An EXPORT: `sale.create`
+   * (a cashier reprinting a credit note for the customer in front of them) and NO assertWritable() —
+   * an expired shop must still print its own credit notes. (CLAUDE.md §6.)
+   */
+  handle<ReturnPrintInvoiceInput, ReturnPrintOutcome>(
+    IPC.returnsPrintInvoice,
+    ReturnPrintInvoiceInput,
+    async (input) => {
+      session.requirePermissionOf('sale.create')
+
+      const db = getDb()
+      const detail = returnsService.getReturn(db, input.id)
+      const symbol = settingsService.get<string>(db, 'currency.symbol', 'Rs')
+      const country = settingsService.get<string>(db, 'shop.country', 'PK')
+      const data = invoiceA4FromReturn(detail, symbol, country)
+      const opts = invoiceA4Options(db)
+
+      if (input.mode === 'pdf') {
+        const day = new Date()
+        const pad = (n: number): string => String(n).padStart(2, '0')
+        const dateStr = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`
+        const safeNumber = data.number.replace(/[\\/:*?"<>|]/g, ' ')
+        const savedPath = await saveReportFile(
+          `Credit note ${safeNumber} - ${dateStr}.pdf`,
+          { name: 'PDF file', extensions: ['pdf'] },
+          () => printer.invoiceA4ToPdfBuffer(data, opts)
+        )
+        if (savedPath) log.info(`[returns] credit note ${data.number} saved to PDF: ${savedPath}`)
+        return { mode: 'pdf', print: null, savedPath }
+      }
+
+      const print = await printer.printInvoiceA4(data, opts, printOptions(db))
+      if (!print.printed && print.suggestSavePdf) {
+        const fallback = await saveInvoicePdfFallback(data, opts, 'Credit note')
+        if (fallback.savedAsPdf) {
+          return { mode: 'pdf', print: null, savedPath: fallback.savedAsPdf }
+        }
+        return { mode: 'print', print: fallback, savedPath: null }
+      }
+      return { mode: 'print', print, savedPath: null }
+    }
+  )
+
   // ═══════════════════════════════════════════════════════════════════════════
   // PRINTING & THE CASH DRAWER
   //
@@ -2371,6 +2492,33 @@ export function registerIpcHandlers(): void {
     // PrintReceiptInput. The only original is the one sale:complete prints as it creates the sale.
     return printSaleReceipt(getDb(), user, input.id, true)
   })
+
+  /**
+   * SAVE THE A4 INVOICE AS A PDF for a sale. For shops whose only USB printer is a Zebra (labels) —
+   * open the PDF and print from Preview to any office printer, or email it. Export: no assertWritable().
+   */
+  handle<SaveInvoicePdfInput, { savedPath: string | null }>(
+    IPC.saveInvoicePdf,
+    SaveInvoicePdfInput,
+    async (input) => {
+      const user = session.requirePermissionOf('sale.create')
+      const db = getDb()
+      const receipt = salesService.receiptFor(db, user, { id: input.id, isDuplicate: true })
+      const data = invoiceA4FromReceipt(receipt)
+      const opts = invoiceA4Options(db)
+      const day = new Date()
+      const pad = (n: number): string => String(n).padStart(2, '0')
+      const dateStr = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`
+      const safeNumber = data.number.replace(/[\\/:*?"<>|]/g, ' ')
+      const savedPath = await saveReportFile(
+        `Invoice ${safeNumber} - ${dateStr}.pdf`,
+        { name: 'PDF file', extensions: ['pdf'] },
+        () => printer.invoiceA4ToPdfBuffer(data, opts)
+      )
+      if (savedPath) log.info(`[printer] invoice ${data.number} saved to PDF: ${savedPath}`)
+      return { savedPath }
+    }
+  )
 
   /**
    * PRINT THE QUOTATION FOR A QUOTE — the thing a quote could not do before.

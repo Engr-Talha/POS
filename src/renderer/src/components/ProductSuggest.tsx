@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Card, Loader, Text, TextInput } from '@mantine/core'
 import { Search } from 'lucide-react'
 import type { ProductListItem } from '@shared/catalog'
@@ -11,6 +12,12 @@ export type ProductSuggestMode = 'search' | 'list'
 type ListFilters = {
   itemType?: 'inventory' | 'non_inventory'
   includeInactive?: boolean
+}
+
+type DropdownBox = {
+  top: number
+  left: number
+  width: number
 }
 
 /**
@@ -26,6 +33,10 @@ type ListFilters = {
  *   - Esc closes the list
  *   - Rows show English name + Urdu (`nameOtherLang`) when present
  *   - `mode: 'search'` uses `products.search` (cashier-safe); `list` uses `products.list`
+ *
+ * The suggestion list is portalled to `document.body` with fixed coords. Mantine `Card` sets
+ * `overflow: hidden`, so an in-flow absolute dropdown gets clipped to a blue sliver (Purchases
+ * "Items received", Stock take, etc.). Portalling is the only fix that works inside every Card.
  */
 export function ProductSuggest({
   value,
@@ -72,7 +83,9 @@ export function ProductSuggest({
   const [open, setOpen] = useState(false)
   const [highlight, setHighlight] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
+  const [box, setBox] = useState<DropdownBox | null>(null)
   const seq = useRef(0)
+  const rootRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const term = value.trim()
@@ -118,6 +131,37 @@ export function ProductSuggest({
     }
   }, [value, minLength, debounceMs, pageSize, mode, listFilters?.itemType, listFilters?.includeInactive])
 
+  function measureBox(): void {
+    const el = rootRef.current
+    if (!el) {
+      setBox(null)
+      return
+    }
+    const rect = el.getBoundingClientRect()
+    setBox({
+      top: rect.bottom + 4,
+      left: rect.left,
+      width: rect.width
+    })
+  }
+
+  // Keep the portalled list glued under the input while it is open (scroll / resize / re-layout).
+  useLayoutEffect(() => {
+    if (!open) {
+      setBox(null)
+      return
+    }
+    measureBox()
+    const onReposition = (): void => measureBox()
+    window.addEventListener('resize', onReposition)
+    // Capture so we catch scrolls on nested overflow containers (main, drawers, cards).
+    window.addEventListener('scroll', onReposition, true)
+    return () => {
+      window.removeEventListener('resize', onReposition)
+      window.removeEventListener('scroll', onReposition, true)
+    }
+  }, [open, suggestions.length])
+
   function pick(item: ProductListItem): void {
     onPick(item)
     setOpen(false)
@@ -147,8 +191,69 @@ export function ProductSuggest({
     }
   }
 
+  const dropdown =
+    open && suggestions.length > 0 && box ? (
+      <Card
+        withBorder
+        shadow="md"
+        padding={0}
+        style={{
+          position: 'fixed',
+          top: box.top,
+          left: box.left,
+          width: box.width,
+          zIndex: 1000,
+          maxHeight: 320,
+          overflowY: 'auto'
+        }}
+      >
+        {suggestions.map((product, index) => (
+          <div
+            key={product.id}
+            onMouseDown={(event) => {
+              event.preventDefault()
+              pick(product)
+            }}
+            onMouseEnter={() => setHighlight(index)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              padding: '8px 14px',
+              cursor: 'pointer',
+              backgroundColor:
+                highlight === index ? 'var(--mantine-color-blue-light)' : undefined,
+              borderTop: index === 0 ? undefined : '1px solid var(--mantine-color-default-border)'
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <Text size="sm" fw={600} truncate>
+                {product.name}
+              </Text>
+              {product.nameOtherLang ? (
+                <Text size="sm" c="dimmed" truncate dir="auto">
+                  {product.nameOtherLang}
+                </Text>
+              ) : null}
+              <Text size="xs" c="dimmed">
+                {product.sku}
+                {product.primaryBarcode ? ` · ${product.primaryBarcode}` : ''}
+                {product.itemType === 'inventory'
+                  ? ` · ${t('common.onHand', { qty: formatQty(product.onHandM) })}`
+                  : ''}
+              </Text>
+            </div>
+            <Text size="sm" fw={600} style={{ whiteSpace: 'nowrap' }}>
+              {formatMoney(product.retailPrice, { symbol: currencySymbol })}
+            </Text>
+          </div>
+        ))}
+      </Card>
+    ) : null
+
   return (
-    <div style={{ position: 'relative', width: '100%' }}>
+    <div ref={rootRef} style={{ position: 'relative', width: '100%' }}>
       <TextInput
         size={size}
         autoFocus={autoFocus}
@@ -191,66 +296,7 @@ export function ProductSuggest({
         }}
       />
 
-      {open && suggestions.length > 0 && (
-        <Card
-          withBorder
-          shadow="md"
-          padding={0}
-          style={{
-            position: 'absolute',
-            top: '100%',
-            left: 0,
-            right: 0,
-            zIndex: 400,
-            marginTop: 4,
-            maxHeight: 320,
-            overflowY: 'auto'
-          }}
-        >
-          {suggestions.map((product, index) => (
-            <div
-              key={product.id}
-              onMouseDown={(event) => {
-                event.preventDefault()
-                pick(product)
-              }}
-              onMouseEnter={() => setHighlight(index)}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                padding: '8px 14px',
-                cursor: 'pointer',
-                backgroundColor:
-                  highlight === index ? 'var(--mantine-color-blue-light)' : undefined,
-                borderTop: index === 0 ? undefined : '1px solid var(--mantine-color-default-border)'
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <Text size="sm" fw={600} truncate>
-                  {product.name}
-                </Text>
-                {product.nameOtherLang ? (
-                  <Text size="sm" c="dimmed" truncate dir="auto">
-                    {product.nameOtherLang}
-                  </Text>
-                ) : null}
-                <Text size="xs" c="dimmed">
-                  {product.sku}
-                  {product.primaryBarcode ? ` · ${product.primaryBarcode}` : ''}
-                  {product.itemType === 'inventory'
-                    ? ` · ${t('common.onHand', { qty: formatQty(product.onHandM) })}`
-                    : ''}
-                </Text>
-              </div>
-              <Text size="sm" fw={600} style={{ whiteSpace: 'nowrap' }}>
-                {formatMoney(product.retailPrice, { symbol: currencySymbol })}
-              </Text>
-            </div>
-          ))}
-        </Card>
-      )}
+      {dropdown ? createPortal(dropdown, document.body) : null}
     </div>
   )
 }

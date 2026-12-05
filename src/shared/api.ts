@@ -38,9 +38,12 @@ import type {
   OutstandingCreditInput,
   OpenDrawerInput,
   PrintReceiptInput,
+  SaveInvoicePdfInput,
   PrintQuotationInput,
   PurchasePrintInvoiceInput,
   PurchasePrintOutcome,
+  ReturnPrintInvoiceInput,
+  ReturnPrintOutcome,
   ReturnableLinesInput,
   ReturnablePurchaseLinesInput,
   CompleteSaleResponse,
@@ -934,6 +937,11 @@ export interface PosApi {
     list: (input: ListReturnsInput) => Promise<Result<PagedResult<ReturnListItem>>>
     /** One return, with its lines and a few joined labels — the return detail screen and the credit note. */
     get: (input: GetReturnInput) => Promise<Result<ReturnDetail>>
+    /**
+     * Print or save the A4 credit note for a return. Takes a RETURN ID — main builds the paper from
+     * the frozen totals. `printed: false` / closed save dialog is not an error.
+     */
+    printInvoice: (input: ReturnPrintInvoiceInput) => Promise<Result<ReturnPrintOutcome>>
   }
 
   /**
@@ -955,6 +963,8 @@ export interface PosApi {
      * `printed: false` is not an error. It means the paper did not come out; the sale is untouched.
      */
     printReceipt: (input: PrintReceiptInput) => Promise<Result<PrintOutcome>>
+    /** Save the sale invoice as an A4 PDF (when the only USB printer is a Zebra for labels). */
+    saveInvoicePdf: (input: SaveInvoicePdfInput) => Promise<Result<{ savedPath: string | null }>>
 
     /**
      * Print the QUOTATION for a quote — the offer, in the customer's hand.

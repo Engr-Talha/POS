@@ -31,10 +31,8 @@ import {
   CircleAlert,
   Copy,
   History,
-  Image as ImageIcon,
   Info,
   Layers,
-  Lock,
   Package,
   Pencil,
   Plus,
@@ -58,7 +56,6 @@ import type {
   ProductDetail,
   ProductPack,
   ProductSupplier,
-  StockLevel,
   StockMovement,
   UpdateProductInput
 } from '@shared/catalog'
@@ -67,7 +64,7 @@ import { MANUAL_MOVEMENT_TYPES } from '@shared/catalog'
 // supplier records through `window.pos.suppliers.*`, so its type comes from '@shared/suppliers' too.
 import type { Supplier } from '@shared/suppliers'
 import { formatMoney, parseMoney } from '@shared/money'
-import { costPerUnit, costToPriceMinor, formatCost, parseCost } from '@shared/cost'
+import { costToPriceMinor, formatCost, parseCost } from '@shared/cost'
 import { formatQty, ONE_UNIT, parseQty } from '@shared/qty'
 import { BASIS_POINTS, priceExclusiveFromInclusive, priceInclusiveFromExclusive } from '@shared/tax'
 
@@ -551,6 +548,25 @@ function priceFromMarkup(costMinor: number, bp: number): number {
   return Math.max(0, Math.round((costMinor * (BASIS_POINTS + bp)) / BASIS_POINTS))
 }
 
+/**
+ * Margin as a share of the SELLING PRICE, in basis points. Null when there is no price to take a
+ * share of. Different question from markupBp — keep them apart (see products.ts).
+ */
+function marginBp(costMinor: number, priceMinor: number): number | null {
+  if (priceMinor <= 0) return null
+  return Math.round(((priceMinor - costMinor) * BASIS_POINTS) / priceMinor)
+}
+
+/**
+ * The inverse of marginBp: the selling price whose profit-share of itself is `bp`.
+ * 100% margin is impossible (price would be infinite) — clamp just under.
+ */
+function priceFromMargin(costMinor: number, bp: number): number {
+  const safeBp = Math.min(bp, BASIS_POINTS - 1)
+  if (BASIS_POINTS - safeBp <= 0) return costMinor
+  return Math.max(0, Math.round((costMinor * BASIS_POINTS) / (BASIS_POINTS - safeBp)))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The stock-adjustment modal — THE ONLY WAY STOCK EVER CHANGES BY HAND.
 // Lives here (not in Stock.tsx) so the product form can use it without an import cycle.
@@ -876,14 +892,17 @@ export function ProductForm({
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
   const [saving, setSaving] = useState(false)
   const [tab, setTab] = useState<string | null>('details')
-  const [adjusting, setAdjusting] = useState(false)
 
   // The price chain's own inputs. NONE of these are columns — supplier price and discount are stored
   // per supplier (Suppliers tab), and the pack size is stored per packing (Packings tab). Here they
   // are a calculator whose one output, UNIT COST, is the thing that gets saved.
   const [supplierPrice, setSupplierPrice] = useState(0)
   const [discountBp, setDiscountBp] = useState(0)
-  const [unitsPerPack, setUnitsPerPack] = useState(1)
+
+  // Inline "add stock" on this screen — posts a real movement (opening / adjustment), never a typed balance.
+  const [stockAddQtyM, setStockAddQtyM] = useState(0)
+  const [stockAddCost, setStockAddCost] = useState(0)
+  const [stockAdding, setStockAdding] = useState(false)
 
   // Only a barcode typed on a NEW product goes in with the create call — once the item exists,
   // barcodes are their own tab with their own endpoints.
@@ -956,7 +975,6 @@ export function ProductForm({
           : 0
       setSupplierPrice(0)
       setDiscountBp(0)
-      setUnitsPerPack(1)
       setForm({
         ...EMPTY_FORM,
         saleUomId: preferred?.id ?? null,
@@ -976,21 +994,27 @@ export function ProductForm({
 
     setDetail(result.data)
     setForm(toForm(result.data.product))
+    setStockAddQtyM(0)
+    setStockAddCost(result.data.product.costPrice)
 
-    // Seed the calculator from the preferred supplier, so the chain shows the real numbers this
-    // shop actually buys at rather than zeros.
+    // Seed the price-chain boxes from what was last typed (list_* on the product). Falling back
+    // to a preferred supplier link, then to unit cost @ 0% discount, used to wipe a real discount
+    // ("100 less 10%" came back as "90 less 0%").
+    const p = result.data.product
     const preferred =
       result.data.suppliers.find((row) => row.isPreferred) ?? result.data.suppliers[0] ?? null
-    setSupplierPrice(preferred?.supplierPrice ?? 0)
-    setDiscountBp(preferred?.discountBp ?? 0)
-
-    // If the item has an alternate packing bigger than the base unit, show that pack size in the
-    // price-chain calculator so edit mode is not a wall of zeros next to a filled cost.
-    const nonBase = result.data.packs.find((pack) => !pack.isBase && pack.packSize > ONE_UNIT)
-    if (nonBase) {
-      setUnitsPerPack(Math.max(1, Math.round(nonBase.packSize / ONE_UNIT)))
+    if (p.listSupplierPrice > 0 || p.listDiscountBp > 0) {
+      setSupplierPrice(p.listSupplierPrice)
+      setDiscountBp(p.listDiscountBp)
+    } else if (preferred && preferred.supplierPrice > 0) {
+      setSupplierPrice(preferred.supplierPrice)
+      setDiscountBp(preferred.discountBp)
+    } else if (p.costPrice > 0) {
+      setSupplierPrice(p.costPrice)
+      setDiscountBp(0)
     } else {
-      setUnitsPerPack(1)
+      setSupplierPrice(0)
+      setDiscountBp(0)
     }
   }, [productId])
 
@@ -1003,7 +1027,6 @@ export function ProductForm({
 
   // ── The price chain, live ──────────────────────────────────────────────────
   const effectiveRateBp = form.isTaxExempt ? 0 : form.taxRateBp
-  const packCost = costAfterDiscount(supplierPrice, discountBp)
   const unitCostMinor = costToPriceMinor(form.costPrice)
 
   const retailExcl =
@@ -1046,18 +1069,65 @@ export function ProductForm({
       form.priceEntryMode === 'inclusive' ? incl : priceExclusiveFromInclusive(incl, effectiveRateBp)
     )
 
-  /** Touching any calculator input re-divides the pack cost down to one unit. */
-  const recomputeUnitCost = (price: number, discount: number, units: number): void => {
-    const safeUnits = units > 0 ? units : 1
-    set('costPrice', costPerUnit(costAfterDiscount(price, discount), safeUnits))
+  /** Supplier price − discount → unit cost. Always for ONE selling unit (packs are on Packings). */
+  const recomputeUnitCost = (price: number, discount: number): void => {
+    set('costPrice', costAfterDiscount(price, discount))
   }
 
+  const costEditable = !editing || (detail?.costEditable ?? true)
+
   const retailProfitBp = markupBp(unitCostMinor, retailExcl)
-  const wholesaleMarginBp = markupBp(unitCostMinor, wholesaleExcl)
+  // Wholesale row is labelled Margin % — that is share-of-price, NOT markup-on-cost.
+  const wholesaleMarginBp = marginBp(unitCostMinor, wholesaleExcl)
   const netProfitMinor = retailExcl - unitCostMinor
+  const profitInputsLocked = readOnly || unitCostMinor <= 0
 
   // ── Save ───────────────────────────────────────────────────────────────────
   const canSave = form.sku.trim() !== '' && form.name.trim() !== '' && form.saleUomId !== null
+
+  /**
+   * The price-chain "Supplier price" box is a calculator — but shopkeepers expect it to come back
+   * after Save. Persist it onto the preferred (or only) supplier link when one exists. No link →
+   * nothing to write; load() will still rebuild the box from unit cost.
+   */
+  async function syncCalculatorToPreferredSupplier(productId: number): Promise<void> {
+    if (supplierPrice <= 0) return
+    const listed = await window.pos.catalog.listProductSuppliers({ productId })
+    if (!listed.ok) return
+    if (listed.data.length === 0) {
+      // Nothing to write onto. Unit cost (on create) still lets load() rebuild the box; if even
+      // that is zero, say so once so the shopkeeper knows why the number vanished last time.
+      if (form.costPrice <= 0) {
+        notifications.show({
+          color: 'gray',
+          title: 'Supplier price will not stick yet',
+          message:
+            'Add a preferred supplier on the Suppliers tab (with this pack price), or set a unit cost. Otherwise the box is empty when you reopen.'
+        })
+      }
+      return
+    }
+    const preferred = listed.data.find((row) => row.isPreferred) ?? listed.data[0]
+    if (!preferred) return
+    if (preferred.supplierPrice === supplierPrice && preferred.discountBp === discountBp) return
+
+    const linked = await window.pos.catalog.linkSupplier({
+      id: preferred.id,
+      productId,
+      supplierId: preferred.supplierId,
+      supplierItemCode: preferred.supplierItemCode,
+      supplierPrice,
+      discountBp,
+      isPreferred: preferred.isPreferred || listed.data.length === 1
+    })
+    if (!linked.ok) {
+      notifications.show({
+        color: 'orange',
+        title: 'Item saved — supplier price not remembered',
+        message: linked.error.userMessage
+      })
+    }
+  }
 
   async function save(): Promise<void> {
     // Pulled out of `form` so the null check survives into both branches below — every item is sold
@@ -1080,6 +1150,8 @@ export function ProductForm({
         saleUomId,
         sizeVolume: orNull(form.sizeVolume),
         costPrice: form.costPrice,
+        listSupplierPrice: supplierPrice,
+        listDiscountBp: discountBp,
         retailPrice: form.retailPrice,
         wholesalePrice: form.wholesalePrice,
         taxRateBp: form.taxRateBp,
@@ -1113,6 +1185,7 @@ export function ProductForm({
         title: 'Item saved',
         message: `${result.data.product.name} is in your catalogue. Its stock is zero until you post an opening movement.`
       })
+      await syncCalculatorToPreferredSupplier(result.data.product.id)
       // Hand the new id up: the parent re-points this form at the saved item, so the barcode,
       // packing, supplier and batch tabs unlock in place instead of dumping us back on the list.
       onSaved(result.data.product.id)
@@ -1146,12 +1219,15 @@ export function ProductForm({
       put('favouriteGroupId', form.favouriteGroupId)
     if (saleUomId !== before.saleUomId) put('saleUomId', saleUomId)
     if (orNull(form.sizeVolume) !== before.sizeVolume) put('sizeVolume', orNull(form.sizeVolume))
-    // costPrice is NOT sent. It is the weighted average of what the shop actually PAID — derived
-    // from stock movements, not a field you type. The form still SHOWS the price chain live (supplier
-    // price → discount → cost → unit cost) because that is how the shopkeeper thinks, but on an
-    // existing item that figure is a preview of what the NEXT purchase will cost, not an instruction
-    // to revalue stock already on the shelf. Sending it used to silently rewrite the cost of existing
-    // stock with no movement and no journal behind it.
+    // Catalogue unit cost while there are no stock movements yet. After the first movement the
+    // service refuses a write — a correction is a stock adjustment / purchase.
+    if (costEditable && form.costPrice !== before.costPrice) {
+      put('costPrice', form.costPrice)
+    }
+    // Price-chain boxes — always remember what was typed (supplier price + discount %), separate
+    // from the stock average.
+    if (supplierPrice !== before.listSupplierPrice) put('listSupplierPrice', supplierPrice)
+    if (discountBp !== before.listDiscountBp) put('listDiscountBp', discountBp)
     if (form.retailPrice !== before.retailPrice) put('retailPrice', form.retailPrice)
     if (form.wholesalePrice !== before.wholesalePrice) put('wholesalePrice', form.wholesalePrice)
     if (form.taxRateBp !== before.taxRateBp) put('taxRateBp', form.taxRateBp)
@@ -1183,10 +1259,63 @@ export function ProductForm({
       return
     }
 
-    setDetail(result.data)
-    setForm(toForm(result.data.product))
+    await syncCalculatorToPreferredSupplier(before.id)
+    // Re-fetch so the suppliers list reflects any price we just wrote onto the preferred link.
+    const refreshed = await window.pos.products.get({ id: before.id })
+    if (refreshed.ok) {
+      setDetail(refreshed.data)
+      setForm(toForm(refreshed.data.product))
+    } else {
+      setDetail(result.data)
+      setForm(toForm(result.data.product))
+    }
     notifications.show({ color: 'teal', title: 'Saved', message: result.data.product.name })
     onSaved(result.data.product.id)
+  }
+
+  /** Posts opening or adjustment from this screen — stock stays movement-based (CLAUDE.md §4). */
+  async function addStockFromForm(): Promise<void> {
+    if (productId === null || stockAddQtyM <= 0) return
+    const onHand = detail?.stock.onHandM ?? 0
+    const isOpening = onHand === 0
+    const unitCost = stockAddCost > 0 ? stockAddCost : form.costPrice
+    if (isOpening && unitCost <= 0) {
+      notifications.show({
+        color: 'orange',
+        title: 'Cost needed',
+        message: 'Enter a cost per unit for the first stock in.'
+      })
+      return
+    }
+
+    setStockAdding(true)
+    const result = await window.pos.stock.adjust({
+      productId,
+      type: isOpening ? 'opening' : 'adjustment',
+      qtyM: stockAddQtyM,
+      unitCost: isOpening ? unitCost : undefined,
+      reasonCode: 'data_entry',
+      note: null
+    })
+    setStockAdding(false)
+
+    if (!result.ok) {
+      notifications.show({
+        color: 'red',
+        title: 'Stock was not changed',
+        message: result.error.userMessage
+      })
+      return
+    }
+
+    notifications.show({
+      color: 'teal',
+      title: isOpening ? 'Opening stock set' : 'Stock added',
+      message: `${form.name || 'Item'} is now ${formatQty(result.data.onHandM)} on hand.`
+    })
+    setStockAddQtyM(0)
+    void load()
+    onSaved(productId)
   }
 
   // ── Render ─────────────────────────────────────────────────────────────────
@@ -1212,8 +1341,6 @@ export function ProductForm({
       </Stack>
     )
   }
-
-  const stock: StockLevel | null = detail?.stock ?? null
 
   return (
     <Stack gap="lg">
@@ -1423,24 +1550,14 @@ export function ProductForm({
                   />
                 </Group>
 
-                <Group grow align="flex-start">
-                  <LookupSelect
-                    listKey="location"
-                    label="Location"
-                    description="Aisle or shelf"
-                    value={form.locationId}
-                    onChange={(value) => set('locationId', value)}
-                    disabled={readOnly}
-                  />
-                  <LookupSelect
-                    listKey="favourite_group"
-                    label="Favourites"
-                    description="Quick-pick tiles on the Sell screen"
-                    value={form.favouriteGroupId}
-                    onChange={(value) => set('favouriteGroupId', value)}
-                    disabled={readOnly}
-                  />
-                </Group>
+                <LookupSelect
+                  listKey="location"
+                  label="Location"
+                  description="Aisle or shelf"
+                  value={form.locationId}
+                  onChange={(value) => set('locationId', value)}
+                  disabled={readOnly}
+                />
 
                 <Divider my={4} />
 
@@ -1474,76 +1591,54 @@ export function ProductForm({
                 <Text fw={600}>Price chain</Text>
               </Group>
               <Text size="xs" c="dimmed" mb="md">
-                Supplier price → discount → cost price → unit cost → retail and wholesale. Everything
-                recalculates as you type. Only <strong>unit cost</strong> and the two{' '}
-                <strong>prices</strong> are saved — the percentages and the net profit are worked out
-                fresh every time, so they can never go stale.
+                Supplier price and discount are saved with the item so they come back the same when you
+                reopen. Unit cost follows from them until the first purchase, then purchases re-average
+                it. Carton sizes go on the <strong>Packings</strong> tab.
               </Text>
 
               <Stack>
                 <Group grow align="flex-start">
                   <CostInput
                     label="Supplier price"
-                    description="What the supplier charges for one pack. 4 decimal places."
+                    description="What the supplier charges for one selling unit. Saved with the item."
                     leftSection={<Text size="sm">{currencySymbol}</Text>}
                     disabled={readOnly}
                     value={supplierPrice}
                     onChange={(value) => {
                       setSupplierPrice(value)
-                      recomputeUnitCost(value, discountBp, unitsPerPack)
+                      // Only drive unit cost while it is still a catalogue figure — never overwrite
+                      // a purchase average from this calculator.
+                      if (costEditable) recomputeUnitCost(value, discountBp)
                     }}
                   />
                   <PercentInput
                     label="Discount"
-                    description="Off the supplier price"
+                    description="Off the supplier price. Saved with the item."
                     disabled={readOnly}
                     value={discountBp}
                     onChange={(value) => {
                       const clamped = Math.min(Math.max(value, 0), BASIS_POINTS)
                       setDiscountBp(clamped)
-                      recomputeUnitCost(supplierPrice, clamped, unitsPerPack)
-                    }}
-                  />
-                </Group>
-
-                <Group grow align="flex-start">
-                  <TextInput
-                    label="Cost price (per pack)"
-                    description="Supplier price less the discount"
-                    readOnly
-                    variant="filled"
-                    leftSection={<Text size="sm">{currencySymbol}</Text>}
-                    rightSection={<Lock size={14} />}
-                    value={formatCost(packCost, { grouping: false })}
-                  />
-                  <ScaledInput
-                    label="Units in one pack"
-                    description="How many selling units are in that pack. A carton of 24 → 24."
-                    disabled={readOnly}
-                    value={unitsPerPack}
-                    parse={parseWholeNumber}
-                    render={String}
-                    onChange={(value) => {
-                      const safe = value > 0 ? value : 1
-                      setUnitsPerPack(safe)
-                      recomputeUnitCost(supplierPrice, discountBp, safe)
+                      if (costEditable) recomputeUnitCost(supplierPrice, clamped)
                     }}
                   />
                 </Group>
 
                 <CostInput
-                  label="Unit cost"
+                  label="Unit cost (what you pay)"
                   description={
-                    editing
-                      ? 'Weighted average of what you actually paid — not typed here. Change it with a stock adjustment or a purchase.'
-                      : 'What ONE selling unit costs you. This is the figure that is saved — and every purchase re-averages it.'
+                    costEditable
+                      ? 'Supplier price less discount. Saved until the first purchase re-averages it.'
+                      : 'Average of what you actually paid — change it with a stock adjustment or a purchase.'
                   }
                   leftSection={<Text size="sm">{currencySymbol}</Text>}
-                  // costPrice is NEVER written on update (CLAUDE.md §4). Edit mode must look read-only
-                  // or the owner types a new cost, presses Save, and only the name sticks.
-                  disabled={readOnly || editing}
+                  disabled={readOnly || !costEditable}
                   value={form.costPrice}
-                  onChange={(value) => set('costPrice', value)}
+                  onChange={(value) => {
+                    set('costPrice', value)
+                    setSupplierPrice(value)
+                    setDiscountBp(0)
+                  }}
                 />
 
                 <Divider label="Selling prices" labelPosition="left" my="xs" />
@@ -1596,14 +1691,24 @@ export function ProductForm({
                     value={retailIncl}
                     onChange={setRetailFromIncl}
                   />
-                  <PercentInput
-                    label="Profit %"
-                    description="On unit cost, before tax"
-                    disabled={readOnly || unitCostMinor <= 0}
-                    placeholder={unitCostMinor <= 0 ? 'Enter a unit cost first' : undefined}
-                    value={retailProfitBp ?? 0}
-                    onChange={(value) => setRetailFromExcl(priceFromMarkup(unitCostMinor, value))}
-                  />
+                  {unitCostMinor <= 0 ? (
+                    <TextInput
+                      label="Profit %"
+                      description="Needs a unit cost first — type one above (or a supplier price)."
+                      disabled
+                      placeholder="Enter a unit cost first"
+                      value=""
+                      rightSection={<Text size="sm">%</Text>}
+                    />
+                  ) : (
+                    <PercentInput
+                      label="Profit %"
+                      description="Markup on unit cost, before tax"
+                      disabled={profitInputsLocked}
+                      value={retailProfitBp ?? 0}
+                      onChange={(value) => setRetailFromExcl(priceFromMarkup(unitCostMinor, value))}
+                    />
+                  )}
                 </Group>
 
                 <Group grow align="flex-start">
@@ -1623,14 +1728,26 @@ export function ProductForm({
                     value={wholesaleIncl}
                     onChange={setWholesaleFromIncl}
                   />
-                  <PercentInput
-                    label="Margin %"
-                    description="On unit cost, before tax"
-                    disabled={readOnly || unitCostMinor <= 0}
-                    placeholder={unitCostMinor <= 0 ? 'Enter a unit cost first' : undefined}
-                    value={wholesaleMarginBp ?? 0}
-                    onChange={(value) => setWholesaleFromExcl(priceFromMarkup(unitCostMinor, value))}
-                  />
+                  {unitCostMinor <= 0 ? (
+                    <TextInput
+                      label="Margin %"
+                      description="Needs a unit cost first — type one above (or a supplier price)."
+                      disabled
+                      placeholder="Enter a unit cost first"
+                      value=""
+                      rightSection={<Text size="sm">%</Text>}
+                    />
+                  ) : (
+                    <PercentInput
+                      label="Margin %"
+                      description="Share of selling price that is profit"
+                      disabled={profitInputsLocked}
+                      value={wholesaleMarginBp ?? 0}
+                      onChange={(value) =>
+                        setWholesaleFromExcl(priceFromMargin(unitCostMinor, value))
+                      }
+                    />
+                  )}
                 </Group>
 
                 <Card withBorder radius="sm" padding="sm" bg="var(--mantine-color-default-hover)">
@@ -1660,154 +1777,93 @@ export function ProductForm({
               </Stack>
             </Card>
 
-            {/* Stock — READ-ONLY, and the form says why. */}
+            {/* Stock — on hand is derived; adding posts a movement with your name on it. */}
             <Card withBorder padding="lg">
-              <Group gap="sm" mb="xs">
+              <Group gap="sm" mb="md">
                 <Boxes size={18} />
-                <Text fw={600}>Balance quantity</Text>
-                <Badge variant="light" color="gray" leftSection={<Lock size={11} />}>
-                  worked out, not typed
-                </Badge>
+                <Text fw={600}>Stock</Text>
               </Group>
 
-              <Text size="xs" c="dimmed" mb="md">
-                Your old system let you type over the stock figure. This one cannot, on purpose: the
-                balance is the sum of every stock movement ever posted, so it always agrees with the
-                history behind it. To change it, post a movement — it takes one click and it records
-                who did it and why.
-              </Text>
-
-              <Group grow align="flex-start" mb="md">
-                <QtyInput
-                  label="Re-order level"
-                  description="Warn me when the balance drops to this."
-                  disabled={readOnly}
-                  value={form.minStockM}
-                  onChange={(value) => set('minStockM', value)}
-                />
-
-                {editing && stock ? (
-                  <Stack gap={2}>
-                    <Text size="sm" fw={500}>
-                      On hand
-                    </Text>
-                    <Group gap="xs" align="baseline">
-                      <Text size="xl" fw={700}>
-                        {formatQty(stock.onHandM)}
+              {!editing ? (
+                <Text size="sm" c="dimmed">
+                  Save the item first, then you can set opening stock here.
+                </Text>
+              ) : (
+                <Stack>
+                  <Group grow align="flex-end">
+                    <Stack gap={2}>
+                      <Text size="sm" fw={500}>
+                        On hand now
                       </Text>
-                      {stock.isBelowReorder && (
-                        <Badge color="orange" variant="light" leftSection={<TriangleAlert size={11} />}>
-                          at or below re-order level
-                        </Badge>
-                      )}
-                      {stock.onHandM < 0 && (
-                        <Badge color="red" variant="light">
+                      <Text size="xl" fw={700}>
+                        {formatQty(detail?.stock.onHandM ?? 0)}
+                      </Text>
+                      {(detail?.stock.onHandM ?? 0) < 0 && (
+                        <Badge color="red" variant="light" w="fit-content">
                           negative
                         </Badge>
                       )}
-                    </Group>
-                    <Text size="xs" c="dimmed">
-                      Average cost {formatCost(stock.avgCost, { symbol: currencySymbol })} · value{' '}
-                      {formatMoney(stock.stockValueMinor, { symbol: currencySymbol })}
-                    </Text>
-                  </Stack>
-                ) : (
-                  <Stack gap={2}>
-                    <Text size="sm" fw={500}>
-                      On hand
-                    </Text>
-                    <Text size="sm" c="dimmed">
-                      Zero until you post an opening movement — available once the item is created.
-                    </Text>
-                  </Stack>
-                )}
-              </Group>
-
-              {editing && stock && (
-                <Button
-                  variant="default"
-                  leftSection={<Plus size={16} />}
-                  disabled={readOnly}
-                  onClick={() => setAdjusting(true)}
-                >
-                  {stock.onHandM === 0 ? 'Set opening stock' : 'Post a stock movement'}
-                </Button>
-              )}
-            </Card>
-
-            {/* Type & tracking */}
-            <Card withBorder padding="lg">
-              <Group gap="sm" mb="md">
-                <Layers size={18} />
-                <Text fw={600}>Type &amp; tracking</Text>
-              </Group>
-
-              <Stack>
-                <Select
-                  label="Item type"
-                  description="A non-inventory item sells and earns but has no stock — a bag charge, a service."
-                  data={[
-                    { value: 'inventory', label: 'Inventory — it has stock' },
-                    { value: 'non_inventory', label: 'Non-inventory — no stock (service, charge)' }
-                  ]}
-                  value={form.itemType}
-                  allowDeselect={false}
-                  disabled={readOnly}
-                  onChange={(value) => value && set('itemType', value as ItemType)}
-                  maw={460}
-                />
-
-                <Switch
-                  label="Track batches and expiry dates"
-                  description="For medicines and food. The till picks the batch closest to expiry, on its own."
-                  checked={form.trackBatches}
-                  disabled={readOnly}
-                  onChange={(event) => set('trackBatches', event.currentTarget.checked)}
-                />
-                <Switch
-                  label="Track serial / IMEI numbers"
-                  description="Only items with this switched on will ask for a serial. A tin of beans still scans in one keystroke."
-                  checked={form.trackSerials}
-                  disabled={readOnly}
-                  onChange={(event) => set('trackSerials', event.currentTarget.checked)}
-                />
-                <Switch
-                  label="Sold by weight"
-                  description="The quantity comes from the scale, not from a count."
-                  checked={form.isWeighted}
-                  disabled={readOnly}
-                  onChange={(event) => set('isWeighted', event.currentTarget.checked)}
-                />
-
-                {editing && (
-                  <>
-                    <Divider my={4} />
-                    <Switch
-                      label="Active"
-                      description="Switch off to retire the item. It is never deleted — last year's receipts still point at it."
-                      checked={form.isActive}
+                    </Stack>
+                    <QtyInput
+                      label="Re-order level"
+                      description="Warn when on hand drops to this"
                       disabled={readOnly}
-                      onChange={(event) => set('isActive', event.currentTarget.checked)}
+                      value={form.minStockM}
+                      onChange={(value) => set('minStockM', value)}
                     />
-                  </>
-                )}
-              </Stack>
-            </Card>
+                  </Group>
 
-            {/* Picture */}
-            <Card withBorder padding="lg">
-              <Group gap="sm" mb="md">
-                <ImageIcon size={18} />
-                <Text fw={600}>Picture</Text>
-              </Group>
-              <TextInput
-                label="Image file"
-                description="The full path to a picture of this item. A picture browser arrives with label printing."
-                placeholder="C:\Users\Shop\Pictures\tea.jpg"
-                disabled={readOnly}
-                value={form.imagePath}
-                onChange={(event) => set('imagePath', event.currentTarget.value)}
-              />
+                  <Divider label="Add stock" labelPosition="left" />
+
+                  <Group grow align="flex-start">
+                    <QtyInput
+                      label="Quantity to add"
+                      description="How many selling units to put on the shelf"
+                      disabled={readOnly}
+                      value={stockAddQtyM}
+                      onChange={setStockAddQtyM}
+                    />
+                    {(detail?.stock.onHandM ?? 0) === 0 && (
+                      <CostInput
+                        label="Cost per unit"
+                        description="What one unit cost you — required for the first stock in"
+                        leftSection={<Text size="sm">{currencySymbol}</Text>}
+                        disabled={readOnly}
+                        value={stockAddCost > 0 ? stockAddCost : form.costPrice}
+                        onChange={setStockAddCost}
+                      />
+                    )}
+                  </Group>
+
+                  <Button
+                    leftSection={<Plus size={16} />}
+                    loading={stockAdding}
+                    disabled={
+                      readOnly ||
+                      stockAddQtyM <= 0 ||
+                      ((detail?.stock.onHandM ?? 0) === 0 &&
+                        (stockAddCost > 0 ? stockAddCost : form.costPrice) <= 0)
+                    }
+                    onClick={() => void addStockFromForm()}
+                    w="fit-content"
+                  >
+                    {(detail?.stock.onHandM ?? 0) === 0 ? 'Set opening stock' : 'Add to stock'}
+                  </Button>
+
+                  {editing && (
+                    <>
+                      <Divider my={4} />
+                      <Switch
+                        label="Active"
+                        description="Switch off to retire the item. It is never deleted."
+                        checked={form.isActive}
+                        disabled={readOnly}
+                        onChange={(event) => set('isActive', event.currentTarget.checked)}
+                      />
+                    </>
+                  )}
+                </Stack>
+              )}
             </Card>
           </Stack>
         </Tabs.Panel>
@@ -1863,38 +1919,8 @@ export function ProductForm({
           )}
         </Tabs.Panel>
       </Tabs>
-
-      <AdjustStockModal
-        opened={adjusting}
-        onClose={() => setAdjusting(false)}
-        product={
-          detail
-            ? {
-                id: detail.product.id,
-                name: detail.product.name,
-                sku: detail.product.sku,
-                onHandM: detail.stock.onHandM
-              }
-            : null
-        }
-        onDone={() => {
-          // Re-fetch the item so the balance quantity re-derives from the movements, and tell the
-          // list its stock figures are stale.
-          void load()
-          if (productId !== null) onSaved(productId)
-        }}
-      />
     </Stack>
   )
-}
-
-/** A whole, non-negative count — "units in one pack". Not money, not qty_m: just a number of things. */
-function parseWholeNumber(input: string): number | null {
-  const cleaned = input.trim()
-  if (cleaned === '') return null
-  if (!/^\d+$/.test(cleaned)) return null
-  const value = Number(cleaned)
-  return Number.isSafeInteger(value) ? value : null
 }
 
 /** Marks the one box of an excl./incl. pair that is actually written to the database. */

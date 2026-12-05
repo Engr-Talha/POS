@@ -1932,6 +1932,7 @@ export function Sell({
           line={cart[modal.index]!}
           info={infos.get(infoKey(cart[modal.index]!))}
           money={money}
+          currencySymbol={settings.currencySymbol}
           mayOverride={mayOverride}
           locked={totals.lines[modal.index]?.editable === false}
           onClose={() => setModal(null)}
@@ -1951,6 +1952,7 @@ export function Sell({
           reason={cartDiscountReason}
           max={totals.preDiscountGross}
           money={money}
+          currencySymbol={settings.currencySymbol}
           onClose={() => setModal(null)}
           onConfirm={(amount, reason) => {
             setCartDiscount(amount)
@@ -2491,6 +2493,7 @@ function LineModal({
   line,
   info,
   money,
+  currencySymbol,
   mayOverride,
   locked,
   onClose,
@@ -2499,6 +2502,7 @@ function LineModal({
   line: SaleLineInput
   info: LineInfo | undefined
   money: (minor: number) => string
+  currencySymbol: string
   mayOverride: boolean
   locked: boolean
   onClose: () => void
@@ -2547,7 +2551,7 @@ function LineModal({
               description={`The item is ${money(catalogPrice)}.`}
               value={discount}
               onChange={setDiscount}
-              leftSection={<Percent size={16} />}
+              leftSection={<Text size="sm">{currencySymbol}</Text>}
               autoFocus
             />
 
@@ -2617,6 +2621,7 @@ function CartDiscountModal({
   reason,
   max,
   money,
+  currencySymbol,
   onClose,
   onConfirm
 }: {
@@ -2624,6 +2629,7 @@ function CartDiscountModal({
   reason: string | null
   max: number
   money: (minor: number) => string
+  currencySymbol: string
   onClose: () => void
   onConfirm: (amount: number, reason: string | null) => void
 }): React.JSX.Element {
@@ -2646,7 +2652,7 @@ function CartDiscountModal({
             description={`The sale is ${money(max)} before any discount.`}
             value={amount}
             onChange={setAmount}
-            leftSection={<Percent size={16} />}
+            leftSection={<Text size="sm">{currencySymbol}</Text>}
             error={tooBig ? 'That is more than the sale itself.' : undefined}
             autoFocus
           />

@@ -33,8 +33,11 @@ import {
   Check,
   BadgeCheck,
   BookOpen,
-  CloudDownload
+  CloudDownload,
+  RefreshCw,
+  Printer
 } from 'lucide-react'
+import type { PrinterInfo } from '@shared/ipc'
 import { UpdatesPanel } from '../../components/UpdatesPanel'
 import { UsageGuidePanel } from '../../components/UsageGuidePanel'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -524,6 +527,136 @@ export function SettingsSection({
   )
 }
 
+/** Zebra / Eltron / similar — for the label-printer slot, not A4 invoices. */
+function looksLikeLabelPrinter(name: string): boolean {
+  return /zebra|eltron|lp[\s_-]?28|zd\d|zt\d|gk\d|gx\d|zdesigner|label/i.test(name)
+}
+
+/**
+ * PRINTER PICKER — the OS list, not a typed name.
+ *
+ * Typing `Zebra_LP2824` wrong is how labels silently fail. Main already exposes `listPrinters`;
+ * this field loads that list, lets the owner tap one, and when the setting is still empty it
+ * auto-picks the obvious printer (Zebra → label slot; anything else → receipt slot).
+ */
+function PrinterPickerField({
+  def,
+  value,
+  disabled,
+  onSave,
+  role
+}: {
+  def: SettingDef
+  value: unknown
+  disabled: boolean
+  onSave: (key: string, value: unknown) => Promise<void>
+  /** Which slot this field fills — drives the auto-pick rule. */
+  role: 'receipt' | 'label'
+}): React.JSX.Element {
+  const current = String(value ?? '')
+  const [printers, setPrinters] = useState<PrinterInfo[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const load = async (autoPick: boolean): Promise<void> => {
+    setLoading(true)
+    setLoadError(null)
+    const result = await window.pos.printing.listPrinters()
+    setLoading(false)
+    if (!result.ok) {
+      setLoadError(result.error.userMessage)
+      setPrinters([])
+      return
+    }
+    setPrinters(result.data)
+
+    // Auto-fill only when the setting is still blank — never overwrite a choice the owner made.
+    if (!autoPick || current.trim() !== '' || disabled) return
+
+    const match =
+      role === 'label'
+        ? result.data.find((p) => looksLikeLabelPrinter(p.name) || looksLikeLabelPrinter(p.displayName))
+        : result.data.find((p) => !looksLikeLabelPrinter(p.name) && !looksLikeLabelPrinter(p.displayName))
+
+    if (match) {
+      void onSave(def.key, match.name)
+      notifications.show({
+        color: 'teal',
+        icon: <Printer size={16} />,
+        title: role === 'label' ? 'Label printer found' : 'Receipt printer found',
+        message: `Using ${match.displayName || match.name}. Change it here any time.`,
+        autoClose: 4000
+      })
+    }
+  }
+
+  useEffect(() => {
+    void load(true)
+    // Only on mount for this field — refreshing is a button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional one-shot + explicit refresh
+  }, [def.key])
+
+  const options = useMemo(() => {
+    const blank =
+      role === 'label'
+        ? { value: '', label: 'None — save labels as PDF' }
+        : { value: '', label: 'Ask each time (print window)' }
+    const fromOs = (printers ?? []).map((p) => ({
+      value: p.name,
+      label: p.displayName && p.displayName !== p.name ? `${p.displayName} (${p.name})` : p.name
+    }))
+    // Keep a saved name visible even if the printer was unplugged this session.
+    if (current !== '' && !fromOs.some((o) => o.value === current)) {
+      fromOs.unshift({ value: current, label: `${current} (not found right now)` })
+    }
+    return [blank, ...fromOs]
+  }, [printers, current, role])
+
+  return (
+    <div>
+      <Group align="flex-end" gap="xs" wrap="nowrap">
+        <Select
+          style={{ flex: 1 }}
+          label={def.label}
+          description={def.help}
+          data={options}
+          value={current}
+          disabled={disabled || loading}
+          searchable
+          allowDeselect={false}
+          placeholder={loading ? 'Looking for printers…' : 'Choose a printer'}
+          onChange={(next) => {
+            if (next == null) return
+            void onSave(def.key, next)
+          }}
+        />
+        <Tooltip label="Refresh the list from this computer">
+          <ActionIcon
+            variant="default"
+            size="lg"
+            aria-label="Refresh printers"
+            disabled={disabled || loading}
+            onClick={() => void load(false)}
+            mb={1}
+          >
+            <RefreshCw size={16} />
+          </ActionIcon>
+        </Tooltip>
+      </Group>
+      {loadError && (
+        <Text size="xs" c="red" mt={4}>
+          {loadError}
+        </Text>
+      )}
+      {!loading && printers !== null && printers.length === 0 && (
+        <Text size="xs" c="dimmed" mt={4}>
+          No printers found yet. Plug one in (or add it in System Settings → Printers), then tap refresh.
+        </Text>
+      )}
+    </div>
+  )
+}
+
 function SettingField({
   def,
   value,
@@ -543,6 +676,44 @@ function SettingField({
       {def.ownerOnly && <Lock size={12} />}
     </Group>
   )
+
+  // Printer names come from the OS — never typed. (A mistyped Zebra name is a silent no-print.)
+  if (def.key === 'printer.name') {
+    return (
+      <div>
+        <PrinterPickerField
+          def={def}
+          value={value}
+          disabled={disabled}
+          onSave={onSave}
+          role="receipt"
+        />
+        {def.warning && (
+          <Alert color="yellow" icon={<TriangleAlert size={16} />} mt="xs" p="xs">
+            <Text size="xs">{def.warning}</Text>
+          </Alert>
+        )}
+      </div>
+    )
+  }
+  if (def.key === 'labels.printerName') {
+    return (
+      <div>
+        <PrinterPickerField
+          def={def}
+          value={value}
+          disabled={disabled}
+          onSave={onSave}
+          role="label"
+        />
+        {def.warning && (
+          <Alert color="yellow" icon={<TriangleAlert size={16} />} mt="xs" p="xs">
+            <Text size="xs">{def.warning}</Text>
+          </Alert>
+        )}
+      </div>
+    )
+  }
 
   const field = ((): React.JSX.Element => {
     switch (def.type) {

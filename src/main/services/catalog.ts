@@ -72,6 +72,8 @@ type ProductRow = {
   sale_uom_id: number
   size_volume: string | null
   cost_price: number
+  list_supplier_price: number
+  list_discount_bp: number
   retail_price: number
   wholesale_price: number
   tax_rate_bp: number
@@ -155,6 +157,8 @@ function toProduct(row: ProductRow): Product {
     saleUomId: row.sale_uom_id,
     sizeVolume: row.size_volume,
     costPrice: row.cost_price,
+    listSupplierPrice: row.list_supplier_price,
+    listDiscountBp: row.list_discount_bp,
     retailPrice: row.retail_price,
     wholesalePrice: row.wholesale_price,
     taxRateBp: row.tax_rate_bp,

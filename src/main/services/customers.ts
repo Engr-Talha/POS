@@ -236,8 +236,12 @@ export function getById(db: DB, rawId: unknown): Customer {
 /**
  * THE CUSTOMER LIST. Paginated and indexed — assume 100k rows, not 10. (CLAUDE.md §4)
  *
- * Searches NAME and PHONE, because two customers share a name and the phone number is what tells them
- * apart. Both columns are indexed (migration 0005).
+ * Filters:
+ *   - `search`          name OR phone (till / pickers — one box)
+ *   - `name` / `phone`  each column on its own (Customers screen)
+ *   - `typeLookupIds`   checkbox multi-select of lookups('customer_type')
+ *
+ * Name, phone and type_lookup_id are all indexed (migration 0005).
  */
 export function list(db: DB, raw: unknown = {}): PagedResult<Customer> {
   const input = parseOrThrow(CustomerListInput, raw, 'customer.list')
@@ -254,6 +258,27 @@ export function list(db: DB, raw: unknown = {}): PagedResult<Customer> {
     // ESCAPE '\' is not optional: without it the backslashes escapeLike() adds are just characters.
     where.push(`(name LIKE @like ESCAPE '\\' OR phone LIKE @like ESCAPE '\\')`)
     params['like'] = `%${escapeLike(input.search)}%`
+  }
+
+  if (input.name) {
+    where.push(`name LIKE @nameLike ESCAPE '\\'`)
+    params['nameLike'] = `%${escapeLike(input.name)}%`
+  }
+
+  if (input.phone) {
+    where.push(`phone LIKE @phoneLike ESCAPE '\\'`)
+    params['phoneLike'] = `%${escapeLike(input.phone)}%`
+  }
+
+  if (input.typeLookupIds && input.typeLookupIds.length > 0) {
+    // Dedupe so a sticky UI cannot blow the IN list with the same id twice.
+    const ids = [...new Set(input.typeLookupIds)]
+    const placeholders = ids.map((_, i) => {
+      const key = `typeId${i}`
+      params[key] = ids[i]
+      return `@${key}`
+    })
+    where.push(`type_lookup_id IN (${placeholders.join(', ')})`)
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''

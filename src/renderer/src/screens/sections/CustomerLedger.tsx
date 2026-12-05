@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ActionIcon,
   Alert,
   Badge,
   Button,
@@ -22,6 +23,7 @@ import {
   Award,
   Building2,
   CircleAlert,
+  Eye,
   HandCoins,
   Hash,
   MapPin,
@@ -30,6 +32,8 @@ import {
   StickyNote,
   TriangleAlert
 } from 'lucide-react'
+import { SaleDetailDrawer } from './SalesHistory'
+import { ReturnDetailDrawer } from './Returns'
 import type {
   Customer,
   CustomerLedgerKind,
@@ -157,6 +161,9 @@ export function CustomerLedger({
   const [pageSize, setPageSize] = useState(PAGE_SIZE)
   const [refresh, setRefresh] = useState(0)
   const [paying, setPaying] = useState(false)
+  /** Credit-sale row → open that invoice in the side drawer (same bill as Sales history). */
+  const [viewSaleId, setViewSaleId] = useState<number | null>(null)
+  const [viewReturnId, setViewReturnId] = useState<number | null>(null)
 
   const { items: types } = useLookupList('customer_type')
   const typeLabel = useMemo(() => {
@@ -399,6 +406,10 @@ export function CustomerLedger({
                       key={`${row.kind}-${row.refId}`}
                       row={row}
                       currencySymbol={currencySymbol}
+                      onViewSale={row.kind === 'sale' ? () => setViewSaleId(row.refId) : undefined}
+                      onViewReturn={
+                        row.kind === 'return' ? () => setViewReturnId(row.refId) : undefined
+                      }
                     />
                   ))}
                 </Table.Tbody>
@@ -428,6 +439,18 @@ export function CustomerLedger({
         currencySymbol={currencySymbol}
         balance={balance}
         onRecorded={afterPayment}
+      />
+
+      <SaleDetailDrawer
+        saleId={viewSaleId}
+        currencySymbol={currencySymbol}
+        onClose={() => setViewSaleId(null)}
+      />
+
+      <ReturnDetailDrawer
+        returnId={viewReturnId}
+        currencySymbol={currencySymbol}
+        onClose={() => setViewReturnId(null)}
       />
     </Stack>
   )
@@ -632,13 +655,21 @@ function LoyaltyPanel({
 
 function StatementRow({
   row,
-  currencySymbol
+  currencySymbol,
+  onViewSale,
+  onViewReturn
 }: {
   row: CustomerLedgerRow
   currencySymbol: string
+  /** Credit-sale rows only — opens the invoice in the side drawer. */
+  onViewSale?: () => void
+  /** Credit-note rows — opens the return / credit note drawer (with Print). */
+  onViewReturn?: () => void
 }): React.JSX.Element {
   const badge = KIND_BADGE[row.kind]
   const balanceColor = row.balanceAfter > 0 ? 'red' : row.balanceAfter < 0 ? 'teal' : 'dimmed'
+  const onView = onViewSale ?? onViewReturn
+  const viewLabel = onViewSale ? 'View this invoice' : 'View this credit note'
 
   return (
     <Table.Tr>
@@ -651,6 +682,19 @@ function StatementRow({
             {badge.label}
           </Badge>
           <Text size="sm">{row.description}</Text>
+          {onView && (
+            <Tooltip label={viewLabel}>
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                size="sm"
+                aria-label={viewLabel}
+                onClick={onView}
+              >
+                <Eye size={16} />
+              </ActionIcon>
+            </Tooltip>
+          )}
         </Group>
       </Table.Td>
       <Table.Td ta="right">

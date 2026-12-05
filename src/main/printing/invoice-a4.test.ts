@@ -6,11 +6,13 @@ import {
   renderInvoiceA4Html,
   invoiceA4FromReceipt,
   invoiceA4FromPurchase,
+  invoiceA4FromReturn,
   type InvoiceA4Options
 } from './invoice-a4'
 import { sampleReceipt } from './sample-receipt'
 import { formatMoney } from '@shared/money'
 import type { PurchaseDetail } from '@shared/purchases'
+import type { ReturnDetail } from '@shared/returns'
 
 /**
  * THE A4 INVOICE HAS BEEN RENDERED AND LOOKED AT — the emitted HTML is written to
@@ -203,6 +205,86 @@ describe('the A4 invoice — a PURCHASE', () => {
     // The long name is present, and the name cell carries the wrap rule.
     expect(html).toContain('Extra Long Product Name That Really Should Wrap')
     expect(html).toMatch(/overflow-wrap\s*:\s*anywhere/i)
+  })
+})
+
+function sampleReturn(): ReturnDetail {
+  return {
+    id: 3,
+    saleId: 10,
+    at: new Date('2026-12-05T15:13:30.000Z').toISOString(),
+    userId: 1,
+    approvedByUserId: 1,
+    approvedByRole: 'owner',
+    reasonCode: 'no_longer_needed',
+    reasonText: 'No longer needed',
+    settlement: 'customer_credit',
+    refundMethodLookupId: null,
+    exchangeGroupId: null,
+    subtotalNet: 100_000,
+    taxTotal: 0,
+    grandTotal: 100_000,
+    journalId: 50,
+    notes: null,
+    createdAt: new Date('2026-12-05T15:13:30.000Z').toISOString(),
+    saleInvoiceNo: 'INV-2026-000010',
+    customerId: 7,
+    customerName: 'ZamZam',
+    cashierName: 'Talha',
+    refundMethodLabel: null,
+    lines: [
+      {
+        id: 1,
+        returnId: 3,
+        saleLineId: 20,
+        productId: 5,
+        nameSnapshot: '5C Battery',
+        qtyM: 10_000,
+        uom: 'Pieces',
+        net: 100_000,
+        taxRateBp: 0,
+        taxAmount: 0,
+        gross: 100_000,
+        unitCost: 500_000,
+        restocked: true,
+        stockable: true,
+        batchId: null,
+        createdAt: new Date('2026-12-05T15:13:30.000Z').toISOString()
+      }
+    ]
+  }
+}
+
+describe('the A4 credit note — a RETURN', () => {
+  const detail = sampleReturn()
+  const data = invoiceA4FromReturn(detail, 'Rs', 'PK')
+  const html = renderInvoiceA4Html(data, FULL_OPTS)
+
+  it('was rendered and written out for a human to look at', () => {
+    const path = join(tmpdir(), 'invoice-a4-credit-note.html')
+    writeFileSync(path, html, 'utf8')
+    expect(html).toContain('<!doctype html>')
+  })
+
+  it('carries the title CREDIT NOTE, CN number, against-invoice, and customer', () => {
+    expect(html).toContain('CREDIT NOTE')
+    expect(html).toContain('CN-3')
+    expect(html).toContain('INV-2026-000010')
+    expect(html).toContain('ZamZam')
+    expect(html).toContain("Credited to the customer's account")
+    expect(html).toContain('5C Battery')
+  })
+
+  it('carries the FROZEN totals through — credit total matches the return', () => {
+    expect(data.grandTotal).toBe(100_000)
+    expect(data.subtotalNet).toBe(100_000)
+    expect(html).toContain('CREDIT TOTAL')
+    expect(html).toContain(formatMoney(100_000, { symbol: 'Rs' }))
+  })
+
+  it('has NO box-shadow and loads NOTHING off the network', () => {
+    expect(html).not.toMatch(/box-shadow\s*:/i)
+    expect(html).not.toMatch(/https?:\/\//)
   })
 })
 

@@ -116,6 +116,23 @@ describe('barcodes', () => {
     expect(match!.product.id).toBe(id)
     expect(match!.product.name).toBe('Coke 1.5L')
     expect(match!.pack).toBeNull() // a plain barcode sells ONE base unit
+    // addBarcode rewrites a bad check digit; the stored form is what the sticker must encode.
+    expect(catalog.listBarcodes(t.db, id)[0]!.barcode).toBe('8964000123454')
+  })
+
+  /**
+   * REGRESSION — Zebra E30 / invalid check digit. A 13-digit code filed with the wrong check digit
+   * (seed data, a fat-finger import) prints on the LP2824 with the CORRECTED digit. The scanner
+   * returns that corrected number. Store and lookup both go through normalizeBarcode, so filing
+   * `…028` and scanning `…021` are the same product.
+   */
+  it('an EAN-13 filed with a bad check digit still rings up when the scanner returns the valid one', () => {
+    const id = makeProduct(t.db, { name: 'Basmati Rice 1kg', sku: 'RICE1' })
+    catalog.addBarcode(t.db, { productId: id, barcode: '8964000000028' })
+
+    expect(catalog.listBarcodes(t.db, id)[0]!.barcode).toBe('8964000000021')
+    expect(catalog.findProductByBarcode(t.db, '8964000000021')?.product.id).toBe(id)
+    expect(catalog.findProductByBarcode(t.db, '8964000000028')?.product.id).toBe(id)
   })
 
   /**

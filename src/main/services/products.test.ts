@@ -169,6 +169,17 @@ describe('the price chain — the legacy screen’s real numbers, in integers', 
     expect(products.marginBp(COST_PRICE, 0)).toBeNull()
   })
 
+  it('Profit % and Margin % boxes round-trip: typed % → price → same %', () => {
+    // Regression: the form's Margin % was wrongly using markup-on-cost, so typing 5% set the
+    // wholesale price as if it were profit-on-cost and the displayed % never matched what was typed.
+    const at5Markup = products.priceFromMarkupBp(COST_PRICE, 526)
+    expect(products.markupBp(COST_PRICE, at5Markup)).toBe(526)
+
+    const at5Margin = products.priceFromMarginBp(COST_PRICE, 500)
+    expect(at5Margin).toBe(WHOLESALE)
+    expect(products.marginBp(COST_PRICE, at5Margin)).toBe(500)
+  })
+
   it('a loss shows as a negative profit, not as zero', () => {
     // Selling Rs 2185 stock at Rs 2000 loses Rs 185 a piece, and the form must say so.
     const p = products.pricing({
@@ -501,6 +512,66 @@ describe('update — writes ONLY the fields the form edited (trap #18)', () => {
     )
     expect(products.getById(t.db, product.id).product.sku).toBe('STK-002')
   })
+
+  it('remembers supplier price and discount % on the product so reopen is not rebuilt wrong', () => {
+    // Regression: typed "100 less 10%" → unit cost 90; reopen showed "90 less 0%" because only
+    // cost_price was saved. list_* columns hold the boxes themselves.
+    const { product } = products.create(
+      t.db,
+      actor,
+      legacyItem({
+        sku: 'STK-LIST-PRICE',
+        costPrice: parseCost('90.0000')!,
+        listSupplierPrice: parseCost('100.0000')!,
+        listDiscountBp: 1000
+      })
+    )
+    expect(product.listSupplierPrice).toBe(1_000_000)
+    expect(product.listDiscountBp).toBe(1000)
+
+    const updated = products.update(t.db, actor, {
+      id: product.id,
+      listSupplierPrice: parseCost('200.0000')!,
+      listDiscountBp: 500
+    })
+    expect(updated.product.listSupplierPrice).toBe(2_000_000)
+    expect(updated.product.listDiscountBp).toBe(500)
+    expect(updated.product.costPrice).toBe(parseCost('90.0000')!) // average untouched
+  })
+
+  it('lets you set and correct unit cost while the item has never had a stock movement', () => {
+    // Regression: TEST-16292915 — cost typed on edit vanished / then locked at a wrong 264 with
+    // no movements, so Average cost showed 264 next to a wholesale of 100 and could not be fixed.
+    const { product } = products.create(
+      t.db,
+      actor,
+      legacyItem({ sku: 'STK-ZERO-COST', costPrice: 0, retailPrice: parseMoney('99.00')! })
+    )
+    expect(product.costPrice).toBe(0)
+    expect(products.getById(t.db, product.id).costEditable).toBe(true)
+
+    const updated = products.update(t.db, actor, { id: product.id, costPrice: COST_PRICE })
+    expect(updated.product.costPrice).toBe(COST_PRICE)
+    expect(updated.costEditable).toBe(true)
+
+    // Still no movements → a wrong typed cost must be correctable (264 → real cost).
+    const corrected = products.update(t.db, actor, {
+      id: product.id,
+      costPrice: parseCost('100.0000')!
+    })
+    expect(corrected.product.costPrice).toBe(1_000_000)
+  })
+
+  it('refuses to type over a unit cost once stock movements exist', () => {
+    const { product } = products.create(t.db, actor, legacyItem())
+    move(product.id, 10 * ONE_UNIT, 'purchase') // cost is now derived from movements
+    expect(products.getById(t.db, product.id).costEditable).toBe(false)
+
+    expectUserMessage(
+      () => products.update(t.db, actor, { id: product.id, costPrice: COST_PRICE + 1_000 }),
+      /stock adjustment or a purchase/i
+    )
+  })
 })
 
 describe('deactivate — never delete: last year’s sale still has to print', () => {
@@ -732,7 +803,7 @@ describe('variants — one group, many children, each a real product', () => {
         variantGroupId: group.id,
         attributes: { size: 'M', colour: 'red' },
         retailPrice: parseMoney('1200.00')!,
-        barcodes: ['2000000000017']
+        barcodes: ['2000000000015']
       })
     )
 
@@ -745,7 +816,7 @@ describe('variants — one group, many children, each a real product', () => {
         variantGroupId: group.id,
         attributes: { size: 'L', colour: 'red' },
         retailPrice: parseMoney('1350.00')!, // a larger shirt costs more — its OWN price
-        barcodes: ['2000000000024']
+        barcodes: ['2000000000022']
       })
     )
 
@@ -759,7 +830,7 @@ describe('variants — one group, many children, each a real product', () => {
     expect(stock.onHand(t.db, medium.product.id)).toBe(4 * ONE_UNIT)
     expect(stock.onHand(t.db, large.product.id)).toBe(1 * ONE_UNIT)
     expect(large.product.retailPrice).toBe(135_000)
-    expect(products.getById(t.db, large.product.id).barcodes[0]!.barcode).toBe('2000000000024')
+    expect(products.getById(t.db, large.product.id).barcodes[0]!.barcode).toBe('2000000000022')
     expect(medium.product.attributes).toEqual({ size: 'M', colour: 'red' })
   })
 

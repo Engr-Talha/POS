@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Group,
   Select,
   Skeleton,
@@ -138,28 +139,36 @@ function CustomerList({
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(PAGE_SIZE)
-  const [search, setSearch] = useState('')
-  const [debounced, setDebounced] = useState('')
+  const [nameFilter, setNameFilter] = useState('')
+  const [phoneFilter, setPhoneFilter] = useState('')
+  const [debouncedName, setDebouncedName] = useState('')
+  const [debouncedPhone, setDebouncedPhone] = useState('')
+  /** lookups('customer_type') ids the owner ticked. Empty = every type. */
+  const [typeIds, setTypeIds] = useState<number[]>([])
   const [includeInactive, setIncludeInactive] = useState(false)
 
-  // The customer_type labels, so the row can show "Wholesale" instead of a lookup id. Loaded once.
+  // The customer_type labels, so the row can show "Wholesale" instead of a lookup id. Loaded once —
+  // and the same list drives the type checkboxes (never hardcoded).
   const { items: types } = useLookupList('customer_type')
   const typeLabel = useMemo(
     () => new Map((types ?? []).map((t) => [t.id, t.label] as const)),
     [types]
   )
 
-  // A human types a name letter by letter; debouncing keeps us from firing a query per keystroke.
+  // A human types a name/phone letter by letter; debouncing keeps us from firing a query per keystroke.
   useEffect(() => {
-    const timer = setTimeout(() => setDebounced(search.trim()), 200)
+    const timer = setTimeout(() => {
+      setDebouncedName(nameFilter.trim())
+      setDebouncedPhone(phoneFilter.trim())
+    }, 200)
     return () => clearTimeout(timer)
-  }, [search])
+  }, [nameFilter, phoneFilter])
 
   // A changed filter puts us back on page 1 — page 5 of a different result set is nonsense. (The pager
   // resets the page itself when the rows-per-page changes, so that is deliberately not a dependency.)
   useEffect(() => {
     setPage(1)
-  }, [debounced, includeInactive])
+  }, [debouncedName, debouncedPhone, typeIds, includeInactive])
 
   const load = useCallback(async (): Promise<void> => {
     setRows(null)
@@ -170,7 +179,9 @@ function CustomerList({
     const result = await window.pos.customers.listWithBalances({
       page,
       pageSize,
-      search: debounced === '' ? undefined : debounced,
+      name: debouncedName === '' ? undefined : debouncedName,
+      phone: debouncedPhone === '' ? undefined : debouncedPhone,
+      typeLookupIds: typeIds.length > 0 ? typeIds : undefined,
       includeInactive: includeInactive || undefined
     })
 
@@ -183,13 +194,20 @@ function CustomerList({
 
     setRows(result.data.rows)
     setTotal(result.data.total)
-  }, [page, pageSize, debounced, includeInactive])
+  }, [page, pageSize, debouncedName, debouncedPhone, typeIds, includeInactive])
 
   useEffect(() => {
     void load()
   }, [load])
 
-  const filtered = debounced !== '' || includeInactive
+  const filtered =
+    debouncedName !== '' || debouncedPhone !== '' || typeIds.length > 0 || includeInactive
+
+  function toggleType(id: number, checked: boolean): void {
+    setTypeIds((current) =>
+      checked ? (current.includes(id) ? current : [...current, id]) : current.filter((x) => x !== id)
+    )
+  }
 
   return (
     <Stack gap="lg">
@@ -197,8 +215,8 @@ function CustomerList({
         <div>
           <Title order={2}>Customers</Title>
           <Text c="dimmed" size="sm" mt={4}>
-            Everyone the shop keeps an account with. Search by name or phone. A red balance is udhaar
-            they owe you; a green one is credit they are holding.
+            Everyone the shop keeps an account with. Filter by name, phone or type. A red balance is
+            udhaar they owe you; a green one is credit they are holding.
           </Text>
         </div>
 
@@ -222,22 +240,60 @@ function CustomerList({
 
       {/* ── Filters ────────────────────────────────────────────────────────── */}
       <Card withBorder padding="md">
-        <Group align="flex-end" gap="md" wrap="wrap">
-          <TextInput
-            style={{ flex: 1, minWidth: 260 }}
-            label="Search"
-            placeholder="Name or phone number…"
-            leftSection={<Search size={16} />}
-            value={search}
-            onChange={(event) => setSearch(event.currentTarget.value)}
-          />
-          <Switch
-            label="Show retired customers"
-            checked={includeInactive}
-            onChange={(event) => setIncludeInactive(event.currentTarget.checked)}
-            pb={8}
-          />
-        </Group>
+        <Stack gap="md">
+          <Group align="flex-end" gap="md" wrap="wrap">
+            <TextInput
+              style={{ flex: 1, minWidth: 200 }}
+              label="Name"
+              placeholder="Customer name…"
+              leftSection={<Search size={16} />}
+              value={nameFilter}
+              onChange={(event) => setNameFilter(event.currentTarget.value)}
+            />
+            <TextInput
+              style={{ flex: 1, minWidth: 180 }}
+              label="Phone"
+              placeholder="Phone number…"
+              value={phoneFilter}
+              onChange={(event) => setPhoneFilter(event.currentTarget.value)}
+            />
+            <Switch
+              label="Show retired customers"
+              checked={includeInactive}
+              onChange={(event) => setIncludeInactive(event.currentTarget.checked)}
+              pb={8}
+            />
+          </Group>
+
+          <div>
+            <Text size="sm" fw={500} mb={6}>
+              Type
+            </Text>
+            {types === null ? (
+              <Skeleton height={22} width={280} />
+            ) : types.length === 0 ? (
+              <Text size="sm" c="dimmed">
+                No customer types yet — add them in Settings → Manage Lists.
+              </Text>
+            ) : (
+              <Group gap="md" wrap="wrap">
+                {types.map((type) => (
+                  <Checkbox
+                    key={type.id}
+                    label={type.label}
+                    checked={typeIds.includes(type.id)}
+                    onChange={(event) => toggleType(type.id, event.currentTarget.checked)}
+                  />
+                ))}
+              </Group>
+            )}
+            {typeIds.length > 0 && (
+              <Text size="xs" c="dimmed" mt={6}>
+                Showing only the types you ticked. Clear them to see everyone.
+              </Text>
+            )}
+          </div>
+        </Stack>
       </Card>
 
       {/* ── Error ──────────────────────────────────────────────────────────── */}

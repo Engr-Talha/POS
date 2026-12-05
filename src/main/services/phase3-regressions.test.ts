@@ -71,13 +71,18 @@ describe('CRITICAL: the product form could rewrite the weighted-average cost', (
     expect(stock.recomputeAverageCost(t.db, productId)).toBe(1_000_000)
     assertStockValueMatchesLedger()
 
-    // The manager edits the item and saves. The form no longer sends costPrice at all — and even if
-    // something did, the service will not write it.
-    products.update(t.db, owner, {
-      id: productId,
-      retailPrice: 20_000,
-      costPrice: 1_500_000 // Rs 150 — an attempt to revalue the shelf by typing
-    } as never)
+    // The manager edits the item and tries to type a new cost. Once stock movements exist, the
+    // service REFUSES that write — cost is the movement average; a correction must go through
+    // stock.adjust() with a balanced journal (CLAUDE.md §4).
+    expectUserMessage(
+      () =>
+        products.update(t.db, owner, {
+          id: productId,
+          retailPrice: 20_000,
+          costPrice: 1_500_000 // Rs 150 — an attempt to revalue the shelf by typing
+        } as never),
+      /stock adjustment or a purchase/i
+    )
 
     const stored = t.db
       .prepare('SELECT cost_price FROM products WHERE id = ?')
@@ -88,7 +93,8 @@ describe('CRITICAL: the product form could rewrite the weighted-average cost', (
     expect(stored).toBe(stock.recomputeAverageCost(t.db, productId))
     assertStockValueMatchesLedger() // the books and the shelf still agree
 
-    // ...and the field they ARE allowed to edit went through.
+    // A save that does NOT touch costPrice still works for the fields they are allowed to edit.
+    products.update(t.db, owner, { id: productId, retailPrice: 20_000 })
     expect(
       t.db.prepare('SELECT retail_price FROM products WHERE id = ?').pluck().get(productId)
     ).toBe(20_000)

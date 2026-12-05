@@ -156,7 +156,11 @@ export function BarcodeLabels({
     notifications.show({
       color: 'teal',
       icon: <Printer size={18} />,
-      title: result.data.path ? 'Label sheet saved' : 'Labels ready',
+      title: result.data.printerName
+        ? `Sent to ${result.data.printerName}`
+        : result.data.path
+          ? 'Label sheet saved'
+          : 'Labels ready',
       message: `${result.data.printedCount} label${result.data.printedCount === 1 ? '' : 's'} produced.${skipped}`
     })
     setCopies(new Map())
@@ -201,9 +205,10 @@ export function BarcodeLabels({
         </Group>
 
         <Text size="xs" c="dimmed">
-          A generated barcode is a valid in-store code your own scanner reads at the till. Items that
-          already carry a supplier barcode keep it — only loose items need one made. Printing labels
-          works even on an expired licence.
+          A generated barcode is a valid in-store code your own scanner reads at the till. Labels can
+          carry the bars, a QR (drawn as graphics for Zebra printers), or both — set that under
+          Settings → Printer, drawer &amp; scanner. Put the Zebra name in Label printer to print
+          straight to it; leave it blank to save a PDF sheet instead. Works on an expired licence.
         </Text>
 
         <ProductSuggest

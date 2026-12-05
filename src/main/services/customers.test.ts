@@ -236,4 +236,46 @@ describe('customers', () => {
     // Unescaped, `%` in LIKE matches everything — and the search would return the whole shop.
     expect(customers.list(t.db, { search: '50%' }).total).toBe(1)
   })
+
+  it('the Customers screen filters name, phone and type separately (checkboxes)', () => {
+    const walkIn = customerTypeId(t, 'walk_in')
+    const wholesale = customerTypeId(t, 'wholesale')
+
+    const ali = customers.create(t.db, actor, {
+      name: 'Ali Khan',
+      phone: '0300-1111111',
+      typeLookupId: walkIn
+    })
+    const bilal = customers.create(t.db, actor, {
+      name: 'Bilal Traders',
+      phone: '0300-2222222',
+      typeLookupId: wholesale
+    })
+    customers.create(t.db, actor, {
+      name: 'No Type Yet',
+      phone: '0300-3333333'
+    })
+
+    // Name-only and phone-only are independent — the till's combined `search` is unchanged.
+    expect(customers.list(t.db, { name: 'Ali' }).rows.map((row) => row.id)).toEqual([ali.id])
+    expect(customers.list(t.db, { phone: '2222' }).rows.map((row) => row.id)).toEqual([bilal.id])
+
+    // Type checkboxes: one type, then two types. A customer with no type never matches a type filter.
+    expect(customers.list(t.db, { typeLookupIds: [wholesale] }).rows.map((row) => row.id)).toEqual([
+      bilal.id
+    ])
+    const both = customers
+      .list(t.db, { typeLookupIds: [walkIn, wholesale] })
+      .rows.map((row) => row.id)
+      .sort((a, b) => a - b)
+    expect(both).toEqual([ali.id, bilal.id].sort((a, b) => a - b))
+
+    // Name + type together (AND).
+    expect(
+      customers.list(t.db, { name: 'Ali', typeLookupIds: [wholesale] }).total
+    ).toBe(0)
+    expect(
+      customers.list(t.db, { name: 'Ali', typeLookupIds: [walkIn] }).rows.map((row) => row.id)
+    ).toEqual([ali.id])
+  })
 })

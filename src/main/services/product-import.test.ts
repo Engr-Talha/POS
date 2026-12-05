@@ -403,8 +403,9 @@ describe('product-import — an imported item is a NORMAL product, fully editabl
     expect(detail.product.nameOtherLang).toBe('کھانا پکانے کا تیل')
     expect(detail.product.retailPrice).toBe(249_900)
     expect(detail.product.wholesalePrice).toBe(230_000)
-    // The barcode the sheet carried is on the item, so the form's barcode list is populated too.
-    expect(detail.barcodes.map((b) => b.barcode)).toContain('8964000112233')
+    // The barcode the sheet carried is on the item (check digit rewritten to a valid EAN-13 so the
+    // printed sticker and the till agree). 8964000112233 → …236.
+    expect(detail.barcodes.map((b) => b.barcode)).toContain('8964000112236')
     // And it is immediately re-editable through the normal update path — no import-only limbo.
     products.update(t.db, actor, { id: found!.id, retailPrice: 260_000 })
     expect(products.getById(t.db, found!.id).product.retailPrice).toBe(260_000)

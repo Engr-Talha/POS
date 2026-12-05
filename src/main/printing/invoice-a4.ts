@@ -4,6 +4,7 @@ import { formatQty } from '@shared/qty'
 import { formatDateTime } from '@shared/dates'
 import type { ReceiptData } from '@shared/receipt'
 import type { PurchaseDetail } from '@shared/purchases'
+import type { ReturnDetail } from '@shared/returns'
 
 /**
  * THE A4 INVOICE — a full-page, letterhead invoice for a SALE and for a PURCHASE.
@@ -60,14 +61,14 @@ export type InvoiceA4Line = {
  * invoice wear the same letterhead no matter which document built the body.
  */
 export type InvoiceA4Data = {
-  kind: 'sale' | 'purchase'
-  /** The invoice number (sale) or the supplier's bill number (purchase). */
+  kind: 'sale' | 'purchase' | 'return'
+  /** The invoice number (sale), supplier bill number (purchase), or credit-note number (return). */
   number: string
   /** ISO8601 — when it happened. Written in the shop's own date format. */
   at: string
-  /** The customer (sale) or the supplier (purchase). May be blank. */
+  /** The customer (sale/return) or the supplier (purchase). May be blank. */
   partyName?: string | null
-  /** "Cashier" (sale) or "Received by" (purchase). May be blank. */
+  /** "Cashier" (sale/return) or "Received by" (purchase). May be blank. */
   handledBy?: string | null
 
   lines: InvoiceA4Line[]
@@ -82,6 +83,19 @@ export type InvoiceA4Data = {
   paid?: number | null
   change?: number | null
   owed?: number | null
+
+  /**
+   * Credit note only — the original sale invoice this return is against
+   * (e.g. "INV-2026-000010"). Printed in the meta block.
+   */
+  againstInvoiceNo?: string | null
+  /**
+   * Credit note only — how the money was settled, already worded for the paper
+   * (e.g. "Credited to the customer's account" / "Refunded by Easypaisa").
+   */
+  settlementNote?: string | null
+  /** Credit note only — the refund reason label, when present. */
+  reasonNote?: string | null
 
   currencySymbol: string
   /** The shop's country decides how a DATE is written. Travels ON the data, never guessed. */
@@ -206,6 +220,52 @@ function unitMoneyFromLine(lineTotal: number, qtyM: number): number {
   return Math.round((lineTotal * 1000) / qtyM)
 }
 
+/**
+ * A CUSTOMER RETURN, as A4 data — the credit note / return invoice.
+ *
+ * Figures come STRAIGHT off ReturnDetail (frozen at return time from the original sale lines). Nothing
+ * multiplies qty × price afresh. The paper title is CREDIT NOTE; the number is `CN-{id}` so it is
+ * distinct from the sale invoice it reverses.
+ */
+export function invoiceA4FromReturn(
+  detail: ReturnDetail,
+  currencySymbol: string,
+  country: string | null
+): InvoiceA4Data {
+  const settlementNote =
+    detail.settlement === 'refund'
+      ? `Refunded${detail.refundMethodLabel ? ` by ${detail.refundMethodLabel}` : ''}`
+      : detail.settlement === 'customer_credit'
+        ? "Credited to the customer's account"
+        : 'Applied to an exchange'
+
+  return {
+    kind: 'return',
+    number: `CN-${detail.id}`,
+    at: detail.at,
+    partyName: detail.customerName ?? null,
+    handledBy: detail.cashierName ?? null,
+    lines: detail.lines.map((line) => ({
+      name: line.nameSnapshot,
+      nameOtherLang: null,
+      qtyM: line.qtyM,
+      uom: line.uom,
+      unitPrice: unitMoneyFromLine(line.gross, line.qtyM),
+      taxRateBp: line.taxRateBp,
+      lineTotal: line.gross
+    })),
+    subtotalNet: detail.subtotalNet,
+    discount: 0,
+    taxTotal: detail.taxTotal,
+    grandTotal: detail.grandTotal,
+    againstInvoiceNo: detail.saleInvoiceNo ?? `sale #${detail.saleId}`,
+    settlementNote,
+    reasonNote: detail.reasonText?.trim() || detail.reasonCode || null,
+    currencySymbol,
+    country
+  }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 // HTML
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -265,10 +325,12 @@ function totalRow(label: string, amount: number, symbol: string, cls = ''): stri
 
 export function renderInvoiceA4Html(doc: InvoiceA4Data, opts: InvoiceA4Options): string {
   const symbol = doc.currencySymbol
-  const title = doc.kind === 'sale' ? 'INVOICE' : 'PURCHASE'
-  const numberLabel = doc.kind === 'sale' ? 'Invoice No' : 'Bill No'
-  const partyLabel = doc.kind === 'sale' ? 'Customer' : 'Supplier'
-  const handledLabel = doc.kind === 'sale' ? 'Cashier' : 'Received by'
+  const title =
+    doc.kind === 'sale' ? 'INVOICE' : doc.kind === 'purchase' ? 'PURCHASE' : 'CREDIT NOTE'
+  const numberLabel =
+    doc.kind === 'sale' ? 'Invoice No' : doc.kind === 'purchase' ? 'Bill No' : 'Credit note'
+  const partyLabel = doc.kind === 'purchase' ? 'Supplier' : 'Customer'
+  const handledLabel = doc.kind === 'purchase' ? 'Received by' : 'Processed by'
 
   const logoHtml =
     opts.logo && opts.logo.trim() !== ''
@@ -300,15 +362,37 @@ export function renderInvoiceA4Html(doc: InvoiceA4Data, opts: InvoiceA4Options):
         )}</span></div>`
       : ''
 
+  const againstHtml =
+    doc.kind === 'return' && (doc.againstInvoiceNo ?? '').trim() !== ''
+      ? `<div class="meta-row"><span class="meta-label">Against</span><span class="meta-value">${escapeHtml(
+          doc.againstInvoiceNo!.trim()
+        )}</span></div>`
+      : ''
+
+  const settlementHtml =
+    doc.kind === 'return' && (doc.settlementNote ?? '').trim() !== ''
+      ? `<div class="meta-row"><span class="meta-label">Settlement</span><span class="meta-value">${escapeHtml(
+          doc.settlementNote!.trim()
+        )}</span></div>`
+      : ''
+
+  const reasonHtml =
+    doc.kind === 'return' && (doc.reasonNote ?? '').trim() !== ''
+      ? `<div class="meta-row"><span class="meta-label">Reason</span><span class="meta-value">${escapeHtml(
+          doc.reasonNote!.trim()
+        )}</span></div>`
+      : ''
+
   const lineRows = doc.lines.map((line) => lineRowHtml(line)).join('')
 
   // The totals: subtotal, discount (only if any), tax (only if any), then the grand total. Then the
   // paid/change (sale) or paid/owed (purchase) — each printed only when it has something to say.
+  // A credit note's grand total IS the amount returned / credited — no paid/owed line.
   const totalRows = [
     totalRow('Subtotal', doc.subtotalNet, symbol),
     doc.discount > 0 ? totalRow('Discount', -doc.discount, symbol) : '',
     doc.taxTotal > 0 ? totalRow('Tax', doc.taxTotal, symbol) : '',
-    totalRow('GRAND TOTAL', doc.grandTotal, symbol, 'grand'),
+    totalRow(doc.kind === 'return' ? 'CREDIT TOTAL' : 'GRAND TOTAL', doc.grandTotal, symbol, 'grand'),
     doc.paid != null && doc.paid > 0 ? totalRow('Paid', doc.paid, symbol, 'soft') : '',
     doc.kind === 'sale' && doc.change != null && doc.change > 0
       ? totalRow('Change', doc.change, symbol, 'soft')
@@ -471,6 +555,9 @@ export function renderInvoiceA4Html(doc: InvoiceA4Data, opts: InvoiceA4Options):
     <div class="meta-row"><span class="meta-label">Date</span><span class="meta-value">${escapeHtml(
       formatDateTime(doc.at, doc.country)
     )}</span></div>
+    ${againstHtml}
+    ${settlementHtml}
+    ${reasonHtml}
   </div>
   <div class="meta-col">
     ${partyHtml}

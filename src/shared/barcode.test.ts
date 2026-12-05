@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { normalizeBarcode } from './barcode'
+import { canonicalizeEan13, ean13FromPayload12, normalizeBarcode } from './barcode'
 
 describe('normalizeBarcode', () => {
   it('strips a Code-128 AIM identifier — the real scan the owner hit', () => {
@@ -44,5 +44,24 @@ describe('normalizeBarcode', () => {
   it('handles an empty or blank input without throwing', () => {
     expect(normalizeBarcode('')).toBe('')
     expect(normalizeBarcode('   ')).toBe('')
+  })
+
+  it('rewrites a bad EAN-13 check digit — the Zebra/till mismatch that broke Basmati labels', () => {
+    // Stored as …028 (wrong); scanner / E30 print returns …021 (right). Both must normalise equal.
+    expect(normalizeBarcode('8964000000028')).toBe('8964000000021')
+    expect(normalizeBarcode('8964000000021')).toBe('8964000000021')
+  })
+})
+
+describe('ean13FromPayload12 / canonicalizeEan13', () => {
+  it('matches published check-digit vectors', () => {
+    expect(ean13FromPayload12('590123412345')).toBe('5901234123457')
+    expect(ean13FromPayload12('400638133393')).toBe('4006381333931')
+    expect(ean13FromPayload12('978014300723')).toBe('9780143007234')
+  })
+
+  it('leaves non-13-digit codes alone', () => {
+    expect(canonicalizeEan13('BL5C')).toBe('BL5C')
+    expect(canonicalizeEan13('896400000002')).toBe('896400000002')
   })
 })

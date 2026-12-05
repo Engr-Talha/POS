@@ -297,6 +297,11 @@ export const IPC = {
   returnsReturnableLines: 'returns:returnableLines',
   returnsList: 'returns:list',
   returnsGet: 'returns:get',
+  /**
+   * PRINT OR SAVE THE A4 CREDIT NOTE for a customer return. Takes a RETURN ID — main reads the frozen
+   * return and builds the paper (never a renderer-built document). Export: works on an expired licence.
+   */
+  returnsPrintInvoice: 'returns:printInvoice',
 
   // ── PRINTING & THE CASH DRAWER ─────────────────────────────────────────────
   //
@@ -304,6 +309,8 @@ export const IPC = {
   // the paper itself. Handing the renderer a "print this ReceiptData" endpoint would let a tampered
   // renderer print a receipt for a sale that never happened, with any total it liked.
   printReceipt: 'printing:printReceipt',
+  /** Save a sale's A4 invoice as PDF — for shops with only a Zebra label printer. */
+  saveInvoicePdf: 'printing:saveInvoicePdf',
   /**
    * THE QUOTATION, ON PAPER — a SALE ID in, exactly as printReceipt takes one, and for exactly the same
    * reason: main reads the quote from the database and builds the paper itself.
@@ -603,7 +610,14 @@ export type BarcodeGenerateMissingInput = z.infer<typeof BarcodeGenerateMissingI
 export type LabelPrintInput = z.infer<typeof LabelPrintInput>
 export type BarcodeGenerateResult = { productId: number; barcode: string }
 export type GenerateMissingResult = { generated: number; alreadyHad: number }
-export type LabelPrintResult = { printedCount: number; skippedNoBarcode: string[]; path: string | null }
+export type LabelPrintResult = {
+  printedCount: number
+  skippedNoBarcode: string[]
+  /** Set when the sheet was saved as a PDF (no label printer configured). */
+  path: string | null
+  /** Set when labels were silent-printed to this system printer (e.g. Zebra_LP2824). */
+  printerName: string | null
+}
 
 // SupplierGetInput ({ id }) is the canonical supplier read input and lives in '@shared/suppliers' —
 // the `supplier:get` handler and the Suppliers screen import it from there. It is NOT redeclared here.
@@ -979,6 +993,9 @@ export const OutstandingCreditInput = z.object({ customerId: RowId })
  */
 export const PrintReceiptInput = z.object({ id: RowId })
 
+/** Save a sale's A4 invoice as a PDF — for shops with no office printer (only a Zebra for labels). */
+export const SaveInvoicePdfInput = z.object({ id: RowId })
+
 /**
  * PRINT OR SAVE THE A4 INVOICE FOR A PURCHASE.
  *
@@ -988,6 +1005,17 @@ export const PrintReceiptInput = z.object({ id: RowId })
  * emails the invoice instead. On 'pdf' the outcome carries the saved path (null if the dialog was closed).
  */
 export const PurchasePrintInvoiceInput = z.object({
+  id: RowId,
+  mode: z.enum(['print', 'pdf']).default('print')
+})
+
+/**
+ * PRINT OR SAVE THE A4 CREDIT NOTE for a customer return.
+ *
+ * A RETURN ID and a MODE — main reads the return from the database and builds the paper from the
+ * frozen line totals. Same security shape as PurchasePrintInvoiceInput / PrintReceiptInput.
+ */
+export const ReturnPrintInvoiceInput = z.object({
   id: RowId,
   mode: z.enum(['print', 'pdf']).default('print')
 })
@@ -1130,6 +1158,11 @@ export type PrintOutcome = {
   printerName: string | null
   /** Cashier-readable, and actionable. Null when it printed. */
   problem: string | null
+  /**
+   * Path of a PDF we saved because this Mac has no A4/office printer (only a Zebra for labels).
+   * The till treats this as success — the document is in the customer's / owner's hands as a file.
+   */
+  savedAsPdf?: string | null
 }
 
 /**
@@ -1145,6 +1178,9 @@ export type PurchasePrintOutcome = {
   print: PrintOutcome | null
   savedPath: string | null
 }
+
+/** Same shape as PurchasePrintOutcome — print OR save the credit note for a return. */
+export type ReturnPrintOutcome = PurchasePrintOutcome
 
 /** Did the drawer open? Same contract, same reason: never an error, always the truth. */
 export type DrawerOutcome = {
@@ -1297,8 +1333,10 @@ export type CartRemoveLineInput = z.infer<typeof CartRemoveLineInput>
 export type ListHeldInput = z.infer<typeof ListHeldInput>
 export type OutstandingCreditInput = z.infer<typeof OutstandingCreditInput>
 export type PrintReceiptInput = z.infer<typeof PrintReceiptInput>
+export type SaveInvoicePdfInput = z.infer<typeof SaveInvoicePdfInput>
 export type PrintQuotationInput = z.infer<typeof PrintQuotationInput>
 export type PurchasePrintInvoiceInput = z.infer<typeof PurchasePrintInvoiceInput>
+export type ReturnPrintInvoiceInput = z.infer<typeof ReturnPrintInvoiceInput>
 export type OpenDrawerInput = z.infer<typeof OpenDrawerInput>
 export type ReturnableLinesInput = z.infer<typeof ReturnableLinesInput>
 export type ReturnablePurchaseLinesInput = z.infer<typeof ReturnablePurchaseLinesInput>

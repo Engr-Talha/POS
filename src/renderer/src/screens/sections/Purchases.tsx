@@ -495,7 +495,8 @@ function PurchaseList({
 // The detail drawer — the GRN's frozen lines and its payments.
 // ─────────────────────────────────────────────────────────────────────────────
 
-function PurchaseDetailDrawer({
+/** Bill side drawer — also opened from the supplier statement (eye icon). */
+export function PurchaseDetailDrawer({
   purchaseId,
   readOnly,
   currencySymbol,

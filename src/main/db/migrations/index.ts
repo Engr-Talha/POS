@@ -39,6 +39,8 @@ import { migration0018 } from './0018_promotions'
 import { migration0019 } from './0019_stock_takes'
 import { migration0020 } from './0020_purchase_void'
 import { migration0021 } from './0021_scanner_min_length'
+import { migration0022 } from './0022_list_supplier_price'
+import { migration0023 } from './0023_fix_ean13_check_digits'
 
 /** Applied in ascending version order. Never renumber, never reorder, never edit a shipped one. */
 export const MIGRATIONS: Migration[] = [
@@ -62,7 +64,9 @@ export const MIGRATIONS: Migration[] = [
   migration0018,
   migration0019,
   migration0020,
-  migration0021
+  migration0021,
+  migration0022,
+  migration0023
 ]
 
 export function runMigrations(db: DB): { applied: number[]; alreadyAt: number } {

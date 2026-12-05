@@ -857,11 +857,19 @@ export function getReturn(db: DB, rawId: unknown): ReturnDetail {
     .prepare('SELECT invoice_no, customer_id FROM sales WHERE id = ?')
     .get(row.sale_id) as { invoice_no: string | null; customer_id: number | null } | undefined
 
+  const customerName =
+    sale?.customer_id != null
+      ? ((db.prepare('SELECT name FROM customers WHERE id = ?').pluck().get(sale.customer_id) as
+          | string
+          | undefined) ?? null)
+      : null
+
   return {
     ...toReturn(row),
     lines,
     saleInvoiceNo: sale?.invoice_no ?? null,
     customerId: sale?.customer_id ?? null,
+    customerName,
     cashierName:
       (db.prepare('SELECT full_name FROM users WHERE id = ?').pluck().get(row.user_id) as
         | string

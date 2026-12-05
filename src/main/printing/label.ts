@@ -1,36 +1,48 @@
 import { formatMoney } from '@shared/money'
 import { htmlToPdfBuffer } from './printer'
+import { qrSvg } from './qr'
 
 /**
- * PEEL-AND-STICK LABEL SHEETS.
+ * PEEL-AND-STICK LABEL SHEETS (and single labels for a Zebra roll).
  *
  * The shop generates in-store barcodes (services/barcode-gen.ts) for its loose goods, then prints
- * sheets of labels to stick on them. This lays those labels out on an A4 sheet as a grid of cells,
- * each one carrying the item name, the barcode as an inline SVG, the human-readable digit string,
- * and (optionally) the price.
+ * labels to stick on them. Each cell carries the item name, a scannable code (EAN-13 bars and/or a
+ * QR drawn as SVG graphics), the human-readable digit string, and (optionally) the price.
  *
- * ── THE BARCODE IS DRAWN, NOT FETCHED ───────────────────────────────────────────────────────────
+ * ── THE CODE IS DRAWN, NOT FETCHED ──────────────────────────────────────────────────────────────
  *
- * There is NO barcode npm library and there will not be one: nothing is installed, CLAUDE.md forbids
- * adding external print assets, and a webfont/image/CDN cannot be reached at the till anyway (offline
- * + CSP). So the EAN-13 bars are drawn here, in pure TypeScript, as `<rect>` modules in an inline
- * `<svg>`. The encoding tables (L/G/R, the first-digit parity table, the guard patterns) are small
- * and well known. The digits underneath print in a SYSTEM font.
+ * There is NO barcode/QR npm library and there will not be one: nothing is installed, CLAUDE.md
+ * forbids adding external print assets, and a webfont/image/CDN cannot be reached at the till
+ * anyway (offline + CSP). EAN-13 bars and QR modules are both pure TypeScript → inline `<svg>`
+ * `<rect>`s. Digits underneath print in a SYSTEM font.
+ *
+ * A Zebra LP2824 (EPL2) has no native QR command — drawing the QR as graphics is how that printer
+ * gets a scannable square. The same SVG works on A4 sheet stock through Chromium.
+ *
+ * ── LAYOUT MODES ───────────────────────────────────────────────────────────────────────────────
+ *
+ *   sheet (default)  A4 grid — `labels.perRow` cells across. Used when saving a PDF, or when no
+ *                    label printer is configured.
+ *   roll             One label per page, `@page` sized to the label. Used when printing silently
+ *                    to a thermal label printer (`labels.printerName`).
  *
  * ── EVERY PRINT TRAP APPLIES (CLAUDE.md §5) ─────────────────────────────────────────────────────
  *
  *   NO box-shadow           Chromium prints a shadow as a grey block (trap #12). Borders only.
  *   NO external font/image  System font stack, no @font-face, no url(), no <img>. (trap #13)
- *   NO trailing blank page  Nothing sets a fixed page height and the last cell forces no page break,
- *                           so there is no phantom final page. (trap #16)
+ *   NO trailing blank page  Nothing sets a fixed body height; roll mode uses one page per label
+ *                           with no trailing empty page. (trap #16)
  *
- * The HTML is a full document written to a temp file and rendered by printToPDF via printing/printer.ts
- * — NEVER loadURL('data:...'), which breaks on large HTML (trap #11).
+ * The HTML is a full document written to a temp file and rendered by print / printToPDF via
+ * printing/printer.ts — NEVER loadURL('data:...'), which breaks on large HTML (trap #11).
  */
+
+export type LabelCodeStyle = 'barcode' | 'qr' | 'both'
+export type LabelLayoutMode = 'sheet' | 'roll'
 
 export type LabelSpec = {
   name: string
-  /** A 13-digit EAN-13 (the digit string is drawn as-is; the bars encode the first 12 + check). */
+  /** The code encoded in the bars / QR (usually a 13-digit EAN-13). */
   barcode: string
   /** Integer minor units. Omit to print no price. */
   price?: number | undefined
@@ -39,16 +51,22 @@ export type LabelSpec = {
 }
 
 export type LabelSheetOptions = {
-  /** How many label cells across the page. From settings (`labels.perRow`). */
+  /** How many label cells across the page. From settings (`labels.perRow`). Ignored in roll mode. */
   perRow: number
   /** Label width in millimetres. From settings (`labels.widthMm`). */
   widthMm: number
   /** Label height in millimetres. From settings (`labels.heightMm`). */
   heightMm: number
-  /** Print the price on the label. From settings (`labels.showPrice`). */
+  /** Print the price on the label. From settings (`labels.showPrice`). Default off — sample stickers omit it. */
   showPrice: boolean
   /** Currency symbol for the price, from Settings (`currency.symbol`). */
   currencySymbol: string
+  /** What to draw on the sticker. From settings (`labels.codeStyle`). Default barcode-only. */
+  codeStyle?: LabelCodeStyle
+  /** sheet = A4 grid (PDF); roll = one label per page for a thermal printer. */
+  layout?: LabelLayoutMode
+  /** Shop name printed at the top of each sticker (Settings `shop.name`). */
+  shopName?: string
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -172,6 +190,99 @@ export function ean13Svg(code13: string): string {
 </svg>`
 }
 
+/**
+ * Code 128 patterns (value 0..106). Each string is 11 modules for data symbols; STOP is 13.
+ * Used for SKUs that are not 13-digit EAN (e.g. F0104006 on the owner's sample stickers).
+ */
+const CODE128_PATTERNS: string[] = [
+  '11011001100', '11001101100', '11001100110', '10010011000', '10010001100',
+  '10001001100', '10011001000', '10011000100', '10001100100', '11001001000',
+  '11001000100', '11000100100', '10110011100', '10011011100', '10011001110',
+  '10111001100', '10011101100', '10011100110', '11001110010', '11001011100',
+  '11001001110', '11011100100', '11001110100', '11101101110', '11101001100',
+  '11100101100', '11100100110', '11101100100', '11100110100', '11100110010',
+  '11011011000', '11011000110', '11000110110', '10100011000', '10001011000',
+  '10001000110', '10110001000', '10001101000', '10001100010', '11010001000',
+  '11000101000', '11000100010', '10110111000', '10110001110', '10001101110',
+  '10111011000', '10111000110', '10001110110', '11101110110', '11010001110',
+  '11000101110', '11011101000', '11011100010', '11011101110', '11101011000',
+  '11101000110', '11100010110', '11101101000', '11101100010', '11100011010',
+  '11101111010', '11001000010', '11110001010', '10100110000', '10100001100',
+  '10010110000', '10010000110', '10000101100', '10000100110', '10110010000',
+  '10110000100', '10011010000', '10011000010', '10000110100', '10000110010',
+  '11000010010', '11001010000', '11110111010', '11000010100', '10001111010',
+  '10100111100', '10010111100', '10010011110', '10111100100', '10011110100',
+  '10011110010', '11110100100', '11110010100', '11110010010', '11011011110',
+  '11011110110', '11110110110', '10101111000', '10100011110', '10001011110',
+  '10111101000', '10111100010', '11110101000', '11110100010', '10111011110',
+  '10111101110', '11101011110', '11110101110', '11010000100', '11010010000',
+  '11010011100', '11000111010'
+]
+
+const CODE128_START_B = 104
+const CODE128_STOP = 106
+
+/**
+ * Code 128 subset B module string for alphanumeric SKUs. Pure TypeScript — no library.
+ * Characters outside printable ASCII (32..126) are dropped so a weird SKU still draws something.
+ */
+export function code128Modules(text: string): string {
+  const chars = [...text].filter((ch) => {
+    const c = ch.charCodeAt(0)
+    return c >= 32 && c <= 126
+  })
+  if (chars.length === 0) return ''
+
+  const values: number[] = [CODE128_START_B]
+  for (const ch of chars) values.push(ch.charCodeAt(0) - 32)
+
+  let checksum = CODE128_START_B
+  for (let i = 1; i < values.length; i++) checksum += values[i]! * i
+  values.push(checksum % 103)
+  values.push(CODE128_STOP)
+
+  let modules = ''
+  for (const v of values) modules += CODE128_PATTERNS[v]!
+  modules += '11' // stop has 2 extra termination bars
+  return modules
+}
+
+/** Code 128 as inline SVG — bars + human-readable text underneath (sample sticker layout). */
+export function code128Svg(text: string): string {
+  const modules = code128Modules(text)
+  if (modules === '') {
+    return `<div class="digits-only">${escapeHtml(text)}</div>`
+  }
+
+  const moduleWidth = 2
+  const barsHeight = 60
+  const textHeight = 14
+  const totalWidth = modules.length * moduleWidth
+  const totalHeight = barsHeight + textHeight
+
+  const rects: string[] = []
+  let i = 0
+  while (i < modules.length) {
+    if (modules[i] === '1') {
+      let run = 1
+      while (i + run < modules.length && modules[i + run] === '1') run++
+      rects.push(
+        `<rect x="${i * moduleWidth}" y="0" width="${run * moduleWidth}" height="${barsHeight}" />`
+      )
+      i += run
+    } else {
+      i++
+    }
+  }
+
+  const safe = escapeHtml(text)
+  const textY = barsHeight + textHeight - 3
+  return `<svg class="bars" viewBox="0 0 ${totalWidth} ${totalHeight}" width="${totalWidth}" height="${totalHeight}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="barcode ${safe}">
+  <g fill="#000">${rects.join('')}</g>
+  <text x="${totalWidth / 2}" y="${textY}" text-anchor="middle" font-family="monospace" font-size="12" letter-spacing="1" fill="#000">${safe}</text>
+</svg>`
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 // THE SHEET
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -196,40 +307,86 @@ function resolveLayout(opts: LabelSheetOptions): {
   return { perRow, widthMm, heightMm }
 }
 
+function codeHtml(label: LabelSpec, style: LabelCodeStyle): string {
+  const showBars = style === 'barcode' || style === 'both'
+  const showQr = style === 'qr' || style === 'both'
+
+  // EAN-13 for 13-digit codes; Code 128 for SKUs like F0104006 (matches the Zebra EPL path).
+  const bars = showBars
+    ? /^\d{13}$/.test(label.barcode)
+      ? ean13Svg(label.barcode)
+      : code128Svg(label.barcode)
+    : ''
+  const qr = showQr
+    ? qrSvg(label.barcode, { moduleSize: 3, quiet: 2, className: 'qr' })
+    : ''
+
+  if (style === 'both' && bars && qr) {
+    return `<div class="codes both">${bars}${qr}</div>`
+  }
+  if (bars) return `<div class="codes">${bars}</div>`
+  if (qr) return `<div class="codes">${qr}</div>`
+  // Fallback: at least print the digits so the sticker is not blank.
+  return `<div class="codes"><div class="digits-only">${escapeHtml(label.barcode)}</div></div>`
+}
+
 function labelCellHtml(label: LabelSpec, opts: LabelSheetOptions): string {
+  const style: LabelCodeStyle = opts.codeStyle ?? 'barcode'
+  const shop =
+    opts.shopName && opts.shopName.trim() !== ''
+      ? `<div class="shop">${escapeHtml(opts.shopName.trim().toUpperCase())}</div>`
+      : ''
   const price =
     opts.showPrice && label.price != null
       ? `<div class="price">${escapeHtml(formatMoney(label.price, { symbol: opts.currencySymbol }))}</div>`
       : ''
-  const sku = label.sku ? `<div class="sku">${escapeHtml(label.sku)}</div>` : ''
 
-  // The name is wrapped, not truncated in the data — a long name simply flows to a second line inside
-  // the cell, and `overflow: hidden` on the cell keeps it from spilling into the neighbour. The bars
-  // and the price stay put because the name sits in its own clamped box.
+  // Sample shelf sticker: shop → product → barcode (with code under bars). No SKU line, no price
+  // unless Settings turns price on.
   return `<div class="label">
-  <div class="name">${escapeHtml(label.name)}</div>
-  <div class="code">${ean13Svg(label.barcode)}</div>
+  ${shop}
+  <div class="name">${escapeHtml(label.name.toUpperCase())}</div>
+  ${codeHtml(label, style)}
   ${price}
-  ${sku}
 </div>`
 }
 
 export function renderLabelSheetHtml(labels: LabelSpec[], opts: LabelSheetOptions): string {
   const { perRow, widthMm, heightMm } = resolveLayout(opts)
+  const layout: LabelLayoutMode = opts.layout ?? 'sheet'
+  const style: LabelCodeStyle = opts.codeStyle ?? 'barcode'
 
-  const cells = labels.map((label) => labelCellHtml(label, opts)).join('\n')
+  const cells = labels.map((label) => labelCellHtml(label, { ...opts, codeStyle: style })).join('\n')
   const empty =
     labels.length === 0
       ? '<div class="empty">No labels to print.</div>'
       : ''
+
+  // Roll = one sticker per page, page exactly the label size (Zebra LP2824 and friends).
+  // Sheet = A4 grid for PDF export / office-sheet stock.
+  const pageCss =
+    layout === 'roll'
+      ? `@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }`
+      : `@page { size: A4; margin: 8mm; }`
+
+  const bodyInner =
+    layout === 'roll'
+      ? labels
+          .map(
+            (label) =>
+              `<div class="roll-page">${labelCellHtml(label, { ...opts, codeStyle: style })}</div>`
+          )
+          .join('\n') || empty
+      : `<div class="sheet">\n${cells}\n</div>\n${empty}`
+
+  const codeMaxH = Math.max(8, heightMm - (layout === 'roll' ? 12 : 14))
 
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
 <style>
-  /* A4, no page margin — the grid gap does the spacing. No fixed body height (trap #16). */
-  @page { size: A4; margin: 8mm; }
+  ${pageCss}
 
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: #fff; }
@@ -249,47 +406,79 @@ export function renderLabelSheetHtml(labels: LabelSpec[], opts: LabelSheetOption
     justify-content: center;
   }
 
+  /* One sticker = one page on a roll printer. No trailing blank page (trap #16). */
+  .roll-page {
+    width: ${widthMm}mm;
+    height: ${heightMm}mm;
+    page-break-after: always;
+    break-after: page;
+  }
+  .roll-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
   /* No box-shadow anywhere — Chromium prints it as a grey block (trap #12). A hairline border is the
-     cut guide for the label stock. */
+     cut guide for sheet stock; on roll stock the border is omitted so it does not burn a frame. */
   .label {
     width: ${widthMm}mm;
     height: ${heightMm}mm;
-    border: 0.2mm dashed #bbb;
-    padding: 1.5mm;
+    border: ${layout === 'roll' ? 'none' : '0.2mm dashed #bbb'};
+    padding: ${layout === 'roll' ? '1mm' : '1.5mm'};
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    justify-content: space-between;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 0.4mm;
     page-break-inside: avoid;
     break-inside: avoid;
   }
 
+  .shop {
+    width: 100%;
+    text-align: left;
+    font-size: ${layout === 'roll' ? '7.5pt' : '9pt'};
+    line-height: 1.05;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    max-height: 1.2em;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
   .name {
     width: 100%;
-    text-align: center;
-    font-size: 8pt;
+    text-align: left;
+    font-size: ${layout === 'roll' ? '6.5pt' : '8pt'};
     line-height: 1.1;
     font-weight: 600;
-    /* Two lines at most — a long name wraps, then is clipped so it can never push the bars out. */
-    max-height: 2.4em;
+    /* Two lines at most — a long name wraps, then is clipped so it can never push the code out. */
+    max-height: 2.2em;
     overflow: hidden;
   }
 
-  .code { width: 100%; text-align: center; flex: 0 0 auto; }
-  .code svg { width: 100%; height: auto; max-height: ${Math.max(8, heightMm - 14)}mm; }
+  .codes {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1.5mm;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  .codes.both { justify-content: space-around; }
+  .codes svg.bars { width: ${style === 'both' ? '58%' : '100%'}; height: auto; max-height: ${codeMaxH}mm; }
+  .codes svg.qr { width: ${style === 'both' ? '32%' : '70%'}; height: auto; max-height: ${codeMaxH}mm; }
+  .digits-only { font-family: monospace; font-size: 9pt; letter-spacing: 1px; }
 
-  .price { font-size: 10pt; font-weight: 700; }
-  .sku { font-size: 6.5pt; color: #444; font-family: monospace; }
+  .price { font-size: ${layout === 'roll' ? '8pt' : '10pt'}; font-weight: 700; align-self: flex-start; }
 
   .empty { padding: 20mm; text-align: center; color: #666; }
 </style>
 </head>
 <body>
-<div class="sheet">
-${cells}
-</div>
-${empty}
+${bodyInner}
 </body>
 </html>`
 }
