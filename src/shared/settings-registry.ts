@@ -622,7 +622,7 @@ export const SETTINGS: SettingDef[] = [
     type: 'text',
     default: '',
     label: 'Label printer',
-    help: 'Picked from printers already installed on this computer (Zebra LP2824 and similar). No extra sharing step — just pick it and print. Leave blank to save labels as a PDF instead. For a Zebra roll set Labels across = 1 and size to your sticker (often 50×25 mm).',
+    help: 'Picked from printers already installed on this computer (Zebra LP2824, or a "Barcode Printer" queue from another POS). No extra sharing step — just pick it and print. If this is blank but a Zebra is installed, Print labels still sends to it automatically; only when none is found do you get a PDF sheet. For a Zebra roll set Labels across = 1 and size to your sticker (often 50×25 mm).',
     group: 'hardware'
   },
 

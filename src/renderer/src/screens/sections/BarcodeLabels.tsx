@@ -207,8 +207,9 @@ export function BarcodeLabels({
         <Text size="xs" c="dimmed">
           A generated barcode is a valid in-store code your own scanner reads at the till. Labels can
           carry the bars, a QR (drawn as graphics for Zebra printers), or both — set that under
-          Settings → Printer, drawer &amp; scanner. Put the Zebra name in Label printer to print
-          straight to it; leave it blank to save a PDF sheet instead. Works on an expired licence.
+          Settings → Printer, drawer &amp; scanner. With a Zebra (or &quot;Barcode Printer&quot;)
+          installed, Print labels sends straight to it automatically; if none is found you get a PDF
+          sheet instead. Works on an expired licence.
         </Text>
 
         <ProductSuggest

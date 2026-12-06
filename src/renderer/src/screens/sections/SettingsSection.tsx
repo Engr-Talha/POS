@@ -38,6 +38,11 @@ import {
   Printer
 } from 'lucide-react'
 import type { PrinterInfo } from '@shared/ipc'
+import {
+  pickLabelPrinter,
+  pickOfficePrinter,
+  shouldRepickOfficePrinter
+} from '@shared/printers'
 import { UpdatesPanel } from '../../components/UpdatesPanel'
 import { UsageGuidePanel } from '../../components/UsageGuidePanel'
 import { useI18n } from '../../i18n/LanguageProvider'
@@ -527,17 +532,12 @@ export function SettingsSection({
   )
 }
 
-/** Zebra / Eltron / similar — for the label-printer slot, not A4 invoices. */
-function looksLikeLabelPrinter(name: string): boolean {
-  return /zebra|eltron|lp[\s_-]?28|zd\d|zt\d|gk\d|gx\d|zdesigner|label/i.test(name)
-}
-
 /**
  * PRINTER PICKER — the OS list, not a typed name.
  *
  * Typing `Zebra_LP2824` wrong is how labels silently fail. Main already exposes `listPrinters`;
- * this field loads that list, lets the owner tap one, and when the setting is still empty it
- * auto-picks the obvious printer (Zebra → label slot; anything else → receipt slot).
+ * this field loads that list, lets the owner tap one, and when the setting is still empty (or was
+ * auto-filled with OneNote / Print-to-PDF / a Zebra in the invoice slot) it picks the right device.
  */
 function PrinterPickerField({
   def,
@@ -570,15 +570,17 @@ function PrinterPickerField({
     }
     setPrinters(result.data)
 
-    // Auto-fill only when the setting is still blank — never overwrite a choice the owner made.
-    if (!autoPick || current.trim() !== '' || disabled) return
+    if (!autoPick || disabled) return
+
+    // Heal a bad Windows auto-pick (OneNote / PDF / Zebra in the invoice slot) and fill blanks.
+    const needsPick =
+      current.trim() === '' || (role === 'receipt' && shouldRepickOfficePrinter(current))
+    if (!needsPick) return
 
     const match =
-      role === 'label'
-        ? result.data.find((p) => looksLikeLabelPrinter(p.name) || looksLikeLabelPrinter(p.displayName))
-        : result.data.find((p) => !looksLikeLabelPrinter(p.name) && !looksLikeLabelPrinter(p.displayName))
+      role === 'label' ? pickLabelPrinter(result.data) : pickOfficePrinter(result.data)
 
-    if (match) {
+    if (match && match.name !== current) {
       void onSave(def.key, match.name)
       notifications.show({
         color: 'teal',

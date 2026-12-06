@@ -1,16 +1,32 @@
 import { BrowserWindow } from 'electron'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ReceiptData, ReceiptWidth } from '@shared/receipt'
 import type { QuotationData } from '@shared/sales'
 import type { DrawerOutcome, PrintOutcome, PrinterInfo } from '@shared/ipc'
 import { AppError, ErrorCode } from '@shared/result'
+import {
+  looksLikeLabelPrinter,
+  looksLikeVirtualPrinter,
+  pickLabelPrinter,
+  pickOfficePrinter,
+  shouldRepickOfficePrinter
+} from '@shared/printers'
 import { renderReceiptHtml } from './receipt'
 import { renderQuotationHtml } from './quotation'
 import { renderInvoiceA4Html, type InvoiceA4Data, type InvoiceA4Options } from './invoice-a4'
 import log from '../logger'
+
+// Re-export so existing imports from this module (and tests) keep working.
+export {
+  looksLikeLabelPrinter,
+  looksLikeVirtualPrinter,
+  pickLabelPrinter,
+  pickOfficePrinter,
+  shouldRepickOfficePrinter
+}
 
 /**
  * THE PRINTER AND THE CASH DRAWER — the two pieces of hardware this app touches.
@@ -75,9 +91,17 @@ const DRAWER_TIMEOUT_MS = 5_000
  */
 const RAW_TIMEOUT_MS = 30_000
 
-/** Zebra / Eltron label printers — they cannot print an A4 invoice via Chromium. */
-export function looksLikeLabelPrinter(name: string): boolean {
-  return /zebra|eltron|lp[\s_-]?28|zd\d|zt\d|gk\d|gx\d|zdesigner|label/i.test(name)
+/**
+ * Safe temp directory for print jobs.
+ * On some Windows accounts TEMP is an 8.3 short path (`FT8149~1.RIA`); resolve it so PowerShell
+ * `-File` and Chromium `loadFile` always see the real path.
+ */
+function printTempRoot(): string {
+  try {
+    return realpathSync(tmpdir())
+  } catch {
+    return tmpdir()
+  }
 }
 
 /** `printer.copies` is 1–5 in the registry. A hand-edited settings row is not to be trusted. */
@@ -272,29 +296,31 @@ export async function printInvoiceA4(
   const copies = clampCopies(options.copies)
   let deviceName = options.printerName.trim()
 
-  // Never send an A4 invoice to a label printer — that is the "Invalid printer settings" failure.
-  if (deviceName !== '' && looksLikeLabelPrinter(deviceName)) {
-    log.warn(
-      `[printer] A4 ${data.kind} ${data.number}: refusing label printer "${deviceName}" — suggest PDF`
-    )
-    return {
-      printed: false,
-      copies: 0,
-      printerName: deviceName,
-      problem:
-        'That printer is for barcode labels only. Saving a PDF instead so you can print the invoice from Preview, or email it.',
-      suggestSavePdf: true
-    }
-  }
+  const devices = await listPrinters()
+  const bestOffice = pickOfficePrinter(devices)
 
-  // No office printer configured: look at what the OS has. If there is nothing but a Zebra (or
-  // nothing at all), Chromium print fails with "Invalid printer settings" — skip straight to PDF.
-  if (deviceName === '') {
-    const devices = await listPrinters()
-    const office = devices.filter(
-      (p) => !looksLikeLabelPrinter(p.name) && !looksLikeLabelPrinter(p.displayName)
+  // Label queue, OneNote / Print-to-PDF / XPS, or a stale name from another PC — never silent-print
+  // A4 there. Prefer the best real office printer (HP etc.); only fall back to PDF when none exist.
+  if (deviceName !== '' && shouldRepickOfficePrinter(deviceName)) {
+    log.warn(
+      `[printer] A4 ${data.kind} ${data.number}: refusing unusable printer "${deviceName}"` +
+        (bestOffice ? ` — using ${bestOffice.name}` : ' — suggest PDF')
     )
-    if (office.length === 0) {
+    if (!bestOffice) {
+      return {
+        printed: false,
+        copies: 0,
+        printerName: deviceName,
+        problem: looksLikeLabelPrinter(deviceName)
+          ? 'That printer is for barcode labels only. Saving a PDF instead so you can print the invoice from Preview, or email it.'
+          : 'That printer cannot print an invoice page (PDF / OneNote / Fax). Saving a PDF instead — open it and print from there, or pick the HP in Settings → Printer.',
+        suggestSavePdf: true
+      }
+    }
+    deviceName = bestOffice.name
+  } else if (deviceName === '') {
+    // Blank Settings: pick HP/LaserJet-class, never the first Windows virtual queue.
+    if (!bestOffice) {
       log.warn(
         `[printer] A4 ${data.kind} ${data.number}: no office printer on this computer — suggest PDF`
       )
@@ -307,8 +333,7 @@ export async function printInvoiceA4(
         suggestSavePdf: true
       }
     }
-    // Prefer the first office printer for a silent job when the shop left Settings blank.
-    deviceName = office[0]!.name
+    deviceName = bestOffice.name
   } else {
     // Settings may hold a name typed on another PC, or Windows displayName vs name drift.
     deviceName = await resolvePrinterDeviceName(deviceName)
@@ -336,20 +361,30 @@ export async function printInvoiceA4(
     const technical = error instanceof Error ? error.message : String(error)
     log.error(`[printer] A4 ${data.kind} invoice ${data.number} DID NOT PRINT: ${technical}`)
 
-    // Retry once without a forced deviceName — lets Chromium use the system default (HP is
-    // default on this Mac). Name mismatch / stale queue is a common "Invalid printer settings".
-    if (/invalid printer settings/i.test(technical) && deviceName !== '') {
+    // Retry on the best office printer, then the system print dialog — never leave the cashier stuck.
+    const retryTargets: string[] = []
+    if (bestOffice && bestOffice.name !== deviceName) retryTargets.push(bestOffice.name)
+    retryTargets.push('') // empty = OS print dialog / system default
+
+    for (const retryName of retryTargets) {
       try {
         const html = renderInvoiceA4Html(data, invoiceOpts)
-        await printHtml(html, { deviceName: '', copies, paper: 'a4' })
+        await printHtml(html, { deviceName: retryName, copies, paper: 'a4' })
         log.info(
-          `[printer] A4 ${data.kind} invoice ${data.number} printed x${copies} via system default (retry after Invalid printer settings on "${deviceName}")`
+          `[printer] A4 ${data.kind} invoice ${data.number} printed x${copies} via ` +
+            `${retryName === '' ? 'system default / print dialog' : retryName} ` +
+            `(retry after failure on "${deviceName}")`
         )
-        return { printed: true, copies, printerName: null, problem: null }
+        return {
+          printed: true,
+          copies,
+          printerName: retryName === '' ? null : retryName,
+          problem: null
+        }
       } catch (retryError) {
         const retryTechnical =
           retryError instanceof Error ? retryError.message : String(retryError)
-        log.error(`[printer] A4 retry also failed: ${retryTechnical}`)
+        log.error(`[printer] A4 retry on "${retryName || 'system default'}" failed: ${retryTechnical}`)
       }
     }
 
@@ -395,7 +430,7 @@ async function printHtml(
     paper?: 'thermal' | 'a4'
   }
 ): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-receipt-'))
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-receipt-'))
   const file = join(dir, 'receipt.html')
   writeFileSync(file, html, 'utf8')
 
@@ -486,11 +521,17 @@ export async function printLabelsEpl(
 ): Promise<void> {
   let name = deviceName.trim()
   if (name === '') {
-    throw new AppError(
-      ErrorCode.VALIDATION,
-      'No label printer is set. Pick one in Settings → Printer, drawer & scanner (Label printer), or leave it blank to save a PDF instead.',
-      'labels.printerName is empty'
-    )
+    // Last chance: another POS may have left a Zebra queue on Windows while Settings is blank.
+    const auto = pickLabelPrinter(await listPrinters())
+    if (!auto) {
+      throw new AppError(
+        ErrorCode.VALIDATION,
+        'No label printer is set. Pick one in Settings → Printer, drawer & scanner (Label printer), or leave it blank to save a PDF instead.',
+        'labels.printerName is empty'
+      )
+    }
+    name = auto.name
+    log.info(`[printer] labels: Settings blank — auto-using label printer ${name}`)
   }
   if (eplJob.length === 0) {
     throw new AppError(
@@ -502,19 +543,42 @@ export async function printLabelsEpl(
 
   name = await resolvePrinterDeviceName(name)
 
-  try {
-    await sendRaw(eplJob, name)
-    log.info(`[printer] labels (EPL ${eplJob.length} bytes) sent to ${name}`)
-  } catch (error) {
-    if (error instanceof AppError) throw error
-    const technical = error instanceof Error ? error.message : String(error)
-    log.error(`[printer] labels DID NOT PRINT on ${name}: ${technical}`)
-    throw new AppError(
-      ErrorCode.UNKNOWN,
-      `The labels did not print on ${name}. Check the printer is on, has labels loaded, and that Settings → Label printer shows the same name Windows lists under Printers & scanners.`,
-      technical
-    )
+  // Prefer the configured queue; if it fails, try other Zebra/"Barcode Printer" queues
+  // (Malgary and Insha often both install a queue for the same LP2824).
+  const devices = await listPrinters()
+  const candidates: string[] = [name]
+  for (const p of devices) {
+    if (!looksLikeLabelPrinter(`${p.name} ${p.displayName}`)) continue
+    if (!candidates.includes(p.name)) candidates.push(p.name)
   }
+  // Prefer ZDesigner/Zebra first if the configured name is only a generic alias.
+  const ranked = pickLabelPrinter(devices)
+  if (ranked && ranked.name !== name) {
+    candidates.splice(1, 0, ranked.name)
+  }
+
+  const tried = new Set<string>()
+  let lastTechnical = ''
+  for (const candidate of candidates) {
+    if (tried.has(candidate)) continue
+    tried.add(candidate)
+    try {
+      await sendRaw(eplJob, candidate)
+      log.info(`[printer] labels (EPL ${eplJob.length} bytes) sent to ${candidate}`)
+      return
+    } catch (error) {
+      if (error instanceof AppError && error.code === ErrorCode.VALIDATION) throw error
+      lastTechnical = error instanceof Error ? error.message : String(error)
+      log.warn(`[printer] labels failed on ${candidate}: ${lastTechnical}`)
+    }
+  }
+
+  log.error(`[printer] labels DID NOT PRINT on ${name}: ${lastTechnical}`)
+  throw new AppError(
+    ErrorCode.UNKNOWN,
+    `The labels did not print on ${name}. Check the printer is on, has labels loaded, and that Settings → Label printer shows the same name Windows lists under Printers & scanners.`,
+    lastTechnical
+  )
 }
 
 /**
@@ -533,7 +597,7 @@ export async function htmlToPdfBuffer(
   html: string,
   pageSize: 'A4' | 'Letter' | 'A5' = 'A4'
 ): Promise<Buffer> {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-report-'))
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-report-'))
   const file = join(dir, 'report.html')
   writeFileSync(file, html, 'utf8')
 
@@ -684,7 +748,7 @@ export async function openCashDrawer(options: OpenDrawerOptions): Promise<Drawer
  *            the system default, which is why the drawer can be tested on the Mac at all.
  */
 async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-raw-'))
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-raw-'))
   const file = join(dir, 'job.bin')
   writeFileSync(file, bytes)
 
@@ -716,8 +780,16 @@ async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
  * `XPS_PASS` or the job is accepted and then silently discarded.
  */
 async function sendRawWindows(filePath: string, printerName: string): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'pos-raw-ps-'))
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-raw-ps-'))
   const scriptPath = join(dir, 'send-raw.ps1')
+  // Always pass the real (non-8.3) path into PowerShell — short TEMP names with a trailing
+  // ".RIA" segment have bitten Windows shops with dotted usernames.
+  let resolvedFile = filePath
+  try {
+    resolvedFile = realpathSync(filePath)
+  } catch {
+    resolvedFile = filePath
+  }
   // Embed paths as single-quoted PowerShell literals (escape embedded single quotes).
   const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`
   const script = `
@@ -773,7 +845,7 @@ public class PosRawPrinter {
 }
 "@
 $printer = ${psQuote(printerName)}
-$path = ${psQuote(filePath)}
+$path = ${psQuote(resolvedFile)}
 $bytes = [System.IO.File]::ReadAllBytes($path)
 $errors = @()
 foreach ($dataType in @('RAW', 'XPS_PASS')) {

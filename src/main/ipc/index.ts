@@ -1122,14 +1122,24 @@ export function registerIpcHandlers(): void {
       return { printedCount: 0, skippedNoBarcode, path: null, printerName: null }
     }
 
-    // Label printer configured (e.g. Zebra_LP2824) → RAW EPL2 (bars + QR graphic). PDF through CUPS
-    // leaves LP2824 jobs stuck; native EPL is what actually peels off the roll.
-    // No printer → save an A4 PDF sheet (same as before).
-    if (printerName !== '') {
-      const epl = renderLabelsEpl(specs, options)
-      await printer.printLabelsEpl(epl, printerName)
-      log.info(`[labels] printed ${specs.length} label(s) on ${printerName}`)
-      return { printedCount: specs.length, skippedNoBarcode, path: null, printerName }
+    // Label printer configured (e.g. Zebra / "Barcode Printer") → RAW EPL2.
+    // Settings blank but a Zebra is installed (common on Windows with Malgary also present) →
+    // auto-print to the best label queue so the cashier is not stuck saving a PDF and failing to
+    // feed it to the Zebra. Only fall back to an A4 PDF sheet when no label printer exists at all.
+    let targetPrinter = printerName
+    if (targetPrinter === '') {
+      const auto = printer.pickLabelPrinter(await printer.listPrinters())
+      if (auto) {
+        targetPrinter = auto.name
+        log.info(`[labels] Settings blank — auto-printing to ${targetPrinter}`)
+      }
+    }
+
+    if (targetPrinter !== '') {
+      const epl = renderLabelsEpl(specs, { ...options, layout: 'roll' })
+      await printer.printLabelsEpl(epl, targetPrinter)
+      log.info(`[labels] printed ${specs.length} label(s) on ${targetPrinter}`)
+      return { printedCount: specs.length, skippedNoBarcode, path: null, printerName: targetPrinter }
     }
 
     const path = await saveReportFile(

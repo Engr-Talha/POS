@@ -65,7 +65,10 @@ const {
   printReceipt,
   openCashDrawer,
   resolvePrinterDeviceName,
-  looksLikeLabelPrinter
+  looksLikeLabelPrinter,
+  looksLikeVirtualPrinter,
+  pickOfficePrinter,
+  pickLabelPrinter
 } = await import('./printer')
 
 beforeEach(() => {
@@ -324,8 +327,22 @@ describe('resolvePrinterDeviceName', () => {
     expect(await resolvePrinterDeviceName('  HP LaserJet 3055  ')).toBe('HP LaserJet 3055')
   })
 
-  it('recognises common label-printer names', () => {
+  it('recognises common label-printer names (including Malgary "Barcode Printer")', () => {
     expect(looksLikeLabelPrinter('ZDesigner LP 2824')).toBe(true)
+    expect(looksLikeLabelPrinter('Barcode Printer')).toBe(true)
     expect(looksLikeLabelPrinter('HP LaserJet 3055')).toBe(false)
+    expect(looksLikeVirtualPrinter('Microsoft Print to PDF')).toBe(true)
+  })
+
+  it('on a typical Windows list picks HP for invoices and ZDesigner for labels', () => {
+    const list = [
+      { name: 'Send To OneNote 16', displayName: 'Send To OneNote 16' },
+      { name: 'Microsoft Print to PDF', displayName: 'Microsoft Print to PDF' },
+      { name: 'Barcode Printer', displayName: 'Barcode Printer' },
+      { name: 'ZDesigner LP 2824', displayName: 'ZDesigner LP 2824' },
+      { name: 'HP LaserJet 3055 UPD PCL 6', displayName: 'HP LaserJet 3055 UPD PCL 6' }
+    ]
+    expect(pickOfficePrinter(list)?.name).toBe('HP LaserJet 3055 UPD PCL 6')
+    expect(pickLabelPrinter(list)?.name).toBe('ZDesigner LP 2824')
   })
 })
