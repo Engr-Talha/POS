@@ -513,11 +513,76 @@ async function printHtml(
 }
 
 /**
- * PRINT LABELS to a Zebra (or any EPL) printer as RAW EPL2.
+ * PRINT LABELS via the Windows printer DRIVER (GDI / Chromium), not RAW bytes.
  *
- * CUPS PDF→EPL on an LP2824 leaves jobs stuck at `processing-to-stop-point` and nothing comes off the
- * roll — that is why HTML/PDF silent-print was abandoned for labels. EPL2 with a `GW` QR bitmap is
- * what the firmware actually prints. THROWS with a cashier-readable AppError on failure.
+ * On this shop's Windows till, Winspool RAW (EPL or ZPL) comes out as hex garbage — either the
+ * ZDesigner queue mangles passthrough, or the LP2824 is stuck in hex-dump mode. The ZDesigner
+ * driver IS built to take a normal Windows print job and translate it; that is what Malgary's
+ * Windows app effectively relies on. So on win32 we render the sticker HTML and silent-print it
+ * at the label page size. macOS keeps RAW EPL (CUPS `lp -o raw`).
+ */
+export async function printLabelsViaDriver(
+  html: string,
+  deviceName: string,
+  pageSizeMm: { widthMm: number; heightMm: number }
+): Promise<void> {
+  let name = deviceName.trim()
+  if (name === '') {
+    const auto = pickLabelPrinter(await listPrinters())
+    if (!auto) {
+      throw new AppError(
+        ErrorCode.VALIDATION,
+        'No label printer is set. Pick one in Settings → Printer, drawer & scanner (Label printer).',
+        'labels.printerName is empty'
+      )
+    }
+    name = auto.name
+  }
+  name = await resolvePrinterDeviceName(name)
+
+  const devices = await listPrinters()
+  const ranked = rankLabelPrinters(devices)
+  const candidates: string[] = []
+  const configured = devices.find((d) => d.name === name)
+  if (configured && !looksLikeDeadPrinterPort(configured.portName, configured.portDescription)) {
+    candidates.push(name)
+  }
+  for (const p of ranked) {
+    if (!candidates.includes(p.name)) candidates.push(p.name)
+  }
+
+  let lastTechnical = ''
+  const tried = new Set<string>()
+  for (const candidate of candidates) {
+    if (tried.has(candidate)) continue
+    tried.add(candidate)
+    try {
+      await printHtml(html, {
+        deviceName: candidate,
+        copies: 1,
+        pageSizeMm,
+        paper: 'thermal'
+      })
+      log.info(
+        `[printer] labels (HTML/driver) printed on ${candidate} @ ${pageSizeMm.widthMm}x${pageSizeMm.heightMm}mm`
+      )
+      return
+    } catch (error) {
+      lastTechnical = error instanceof Error ? error.message : String(error)
+      log.warn(`[printer] label HTML print failed on ${candidate}: ${lastTechnical}`)
+    }
+  }
+
+  throw new AppError(
+    ErrorCode.UNKNOWN,
+    `The labels did not print on ${name}. If the sticker shows hex digits (0-9 A-F), the Zebra is in hex-dump mode — turn it OFF, wait 5 seconds, turn it ON without holding the Feed button, then try again.`,
+    lastTechnical
+  )
+}
+
+/**
+ * PRINT LABELS as RAW bytes (EPL2 / ZPL). Used on macOS (CUPS `lp -o raw`).
+ * On Windows prefer printLabelsViaDriver — RAW often prints as hex through ZDesigner.
  */
 export async function printLabelsEpl(
   eplJob: Buffer,

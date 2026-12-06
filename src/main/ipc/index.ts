@@ -223,9 +223,8 @@ import * as excelImportService from '../services/excel-import'
 import * as productTemplateService from '../services/product-template'
 import * as productImportService from '../services/product-import'
 import * as barcodeGenService from '../services/barcode-gen'
-import { renderLabelSheetPdf } from '../printing/label'
+import { renderLabelSheetHtml, renderLabelSheetPdf } from '../printing/label'
 import { renderLabelsEpl } from '../printing/epl-label'
-import { renderLabelsZpl } from '../printing/zpl-label'
 import * as salesService from '../services/sales'
 import * as returnsService from '../services/returns'
 import * as purchaseReturnsService from '../services/purchase-returns'
@@ -1137,16 +1136,21 @@ export function registerIpcHandlers(): void {
     }
 
     if (targetPrinter !== '') {
-      // Windows ZDesigner / Malgary queues expect ZPL — EPL RAW prints as garbage hex with no bars.
-      // macOS CUPS was fine with EPL2; keep EPL there.
-      const job =
-        process.platform === 'win32'
-          ? renderLabelsZpl(specs, { ...options, layout: 'roll' })
-          : renderLabelsEpl(specs, { ...options, layout: 'roll' })
-      await printer.printLabelsEpl(job, targetPrinter)
-      log.info(
-        `[labels] printed ${specs.length} label(s) on ${targetPrinter} (${process.platform === 'win32' ? 'ZPL' : 'EPL'})`
-      )
+      const rollOpts = { ...options, layout: 'roll' as const }
+      if (process.platform === 'win32') {
+        // Windows: print sticker HTML through the ZDesigner/Zebra DRIVER (GDI). RAW EPL/ZPL on this
+        // till comes out as hex garbage — either hex-dump mode or the queue does not passthrough.
+        const html = renderLabelSheetHtml(specs, rollOpts)
+        await printer.printLabelsViaDriver(html, targetPrinter, {
+          widthMm: rollOpts.widthMm,
+          heightMm: rollOpts.heightMm
+        })
+        log.info(`[labels] printed ${specs.length} label(s) on ${targetPrinter} (Windows driver/HTML)`)
+      } else {
+        const job = renderLabelsEpl(specs, rollOpts)
+        await printer.printLabelsEpl(job, targetPrinter)
+        log.info(`[labels] printed ${specs.length} label(s) on ${targetPrinter} (EPL)`)
+      }
       return { printedCount: specs.length, skippedNoBarcode, path: null, printerName: targetPrinter }
     }
 
