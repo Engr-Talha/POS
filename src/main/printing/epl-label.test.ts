@@ -38,7 +38,7 @@ describe('EPL2 label jobs (Zebra LP2824)', () => {
     expect(asText).toContain('MALGARY LABS')
   })
 
-  it('draws Code 128 as a GW graphic for alphanumeric codes (BL5C, F0104006)', () => {
+  it('uses native Code 128 (1B) for alphanumeric codes so Windows RAW does not mangle GW binary', () => {
     const buf = renderLabelsEpl(
       [{ name: 'Y91 BF3 BATTERY FIX', barcode: 'F0104006' }],
       {
@@ -54,15 +54,11 @@ describe('EPL2 label jobs (Zebra LP2824)', () => {
     const asText = buf.toString('latin1')
     expect(asText).toContain('F.T.RIAZ TRADERSS')
     expect(asText).toContain('Y91 BF3 BATTERY FIX')
-    expect(asText).toContain('GW') // bars drawn as graphics — not empty text
-    expect(asText).not.toContain('B20,') // native B is EAN-13 only
+    // Pure ASCII EPL — no GW binary (that printed as "foreign language" garbage on Winspool).
+    expect(asText).toContain('1B,')
     expect(asText).toContain('"F0104006"')
+    expect(asText).not.toMatch(/(?<![A-Z])GW\d/)
     expect(asText).not.toMatch(/PKR|Rs\.|0\.00/)
-
-    // The GW payload must contain black modules (a blank bitmap would look like "empty text").
-    const modules = code128Modules('F0104006')
-    const packed = pack1dGwBitmap(modules, 2, 40)
-    expect(packed.data.some((b) => b !== 0)).toBe(true)
   })
 
   it('still uses native EAN-13 (E30) for 13-digit codes', () => {

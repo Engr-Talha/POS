@@ -1,5 +1,5 @@
 import { formatMoney } from '@shared/money'
-import { code128Modules, type LabelCodeStyle, type LabelSpec, type LabelSheetOptions } from './label'
+import { type LabelCodeStyle, type LabelSpec, type LabelSheetOptions } from './label'
 import { encodeQrModules } from './qr'
 
 /**
@@ -133,31 +133,23 @@ function buildOneLabel(
 
   if (showBars) {
     const reservedBottom = opts.showPrice && label.price != null ? 48 : 36
-    const barHeight = showQr ? 50 : Math.min(80, Math.max(40, heightDots - barY - reservedBottom))
+    const barHeight = showQr ? 50 : Math.min(70, Math.max(40, heightDots - barY - reservedBottom))
 
     if (isEan13) {
       // Native EAN-13 — proven on this LP2824 (Basmati / bottled water stickers).
       // p6 is unused for E30; keep 2 for a valid field. B = digits under the bars.
       push(`B20,${barY},0,E30,2,2,${barHeight},B,"${code}"\n`)
     } else {
-      // Alphanumeric / short codes (BL5C, AUT048…, F0104006): draw Code 128 as a GW graphic.
-      // Native `B` with type 1/1B was leaving empty bars and only the text on this printer.
-      const modules = code128Modules(code)
-      if (modules !== '') {
-        const moduleW = 2
-        const { widthBytes, height, data, widthDots: barWidth } = pack1dGwBitmap(
-          modules,
-          moduleW,
-          barHeight
-        )
-        // Centre the bars in the label width when they fit; otherwise left-align with a small margin.
-        const barX = barWidth + 20 <= widthDots ? Math.max(10, Math.floor((widthDots - barWidth) / 2)) : 10
-        push(`GW${barX},${barY},${widthBytes},${height},`)
-        parts.push(data)
-        push('\n')
-        // Human-readable code under the bars (same place as the sample sticker).
-        const textY = barY + barHeight + 4
-        push(`A${barX},${textY},0,1,1,1,N,"${code}"\n`)
+      // Alphanumeric / short codes (R2045, R9HF, F0104006…): native Code 128 (type 1B).
+      //
+      // We used to draw these as a GW binary bitmap. On Windows the ZDesigner / Malgary queue
+      // often "accepts" that RAW job but the binary payload prints as garbage characters
+      // ("another language") with no barcode bars. Pure-ASCII EPL `B` commands survive the
+      // spooler and print real lines the scanner can read.
+      if (code.length > 0) {
+        // 1B = Code 128 subset B (letters + digits). Narrow modules (2,2) fit short SKU codes
+        // on a 50–63 mm sticker without wrapping off the right edge.
+        push(`B20,${barY},0,1B,2,2,${barHeight},B,"${code}"\n`)
       } else {
         push(`A20,${barY},0,2,1,1,N,"${code}"\n`)
       }
