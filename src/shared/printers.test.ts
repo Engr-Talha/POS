@@ -66,9 +66,40 @@ describe('pickOfficePrinter / pickLabelPrinter', () => {
     expect(pick?.name).toBe('HP LaserJet 3055 UPD PCL 6')
   })
 
-  it('picks ZDesigner over the Malgary "Barcode Printer" alias for labels', () => {
-    const pick = pickLabelPrinter(windowsShop)
-    expect(pick?.name).toBe('ZDesigner LP 2824')
+  it('prefers the Malgary "Barcode Printer" on a live USB port over ZDesigner on a dead virtual port', () => {
+    const withPorts = [
+      {
+        name: 'ZDesigner LP 2824',
+        displayName: 'ZDesigner LP 2824',
+        portName: 'USB002',
+        portDescription: 'Virtual printer port for USB'
+      },
+      {
+        name: 'Barcode Printer',
+        displayName: 'Barcode Printer',
+        portName: 'USB001',
+        portDescription: 'Zebra LP2824'
+      }
+    ]
+    expect(pickLabelPrinter(withPorts)?.name).toBe('Barcode Printer')
+  })
+
+  it('still prefers ZDesigner when both queues look live', () => {
+    const bothLive = [
+      {
+        name: 'ZDesigner LP 2824',
+        displayName: 'ZDesigner LP 2824',
+        portName: 'USB002',
+        portDescription: 'Zebra LP2824'
+      },
+      {
+        name: 'Barcode Printer',
+        displayName: 'Barcode Printer',
+        portName: 'USB001',
+        portDescription: 'Zebra LP2824'
+      }
+    ]
+    expect(pickLabelPrinter(bothLive)?.name).toBe('ZDesigner LP 2824')
   })
 
   it('returns null for office pick when only Zebra + virtual queues exist', () => {

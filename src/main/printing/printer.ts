@@ -8,10 +8,12 @@ import type { QuotationData } from '@shared/sales'
 import type { DrawerOutcome, PrintOutcome, PrinterInfo } from '@shared/ipc'
 import { AppError, ErrorCode } from '@shared/result'
 import {
+  looksLikeDeadPrinterPort,
   looksLikeLabelPrinter,
   looksLikeVirtualPrinter,
   pickLabelPrinter,
   pickOfficePrinter,
+  rankLabelPrinters,
   shouldRepickOfficePrinter
 } from '@shared/printers'
 import { renderReceiptHtml } from './receipt'
@@ -21,10 +23,12 @@ import log from '../logger'
 
 // Re-export so existing imports from this module (and tests) keep working.
 export {
+  looksLikeDeadPrinterPort,
   looksLikeLabelPrinter,
   looksLikeVirtualPrinter,
   pickLabelPrinter,
   pickOfficePrinter,
+  rankLabelPrinters,
   shouldRepickOfficePrinter
 }
 
@@ -543,19 +547,24 @@ export async function printLabelsEpl(
 
   name = await resolvePrinterDeviceName(name)
 
-  // Prefer the configured queue; if it fails, try other Zebra/"Barcode Printer" queues
-  // (Malgary and Insha often both install a queue for the same LP2824).
+  // Rank every Zebra/"Barcode Printer" queue — live USB ports first, dead virtual ports last.
+  // Malgary often leaves "Barcode Printer" on the real USB001 while "ZDesigner LP 2824" sits on a
+  // virtual USB port that accepts jobs and never prints.
   const devices = await listPrinters()
-  const candidates: string[] = [name]
-  for (const p of devices) {
-    if (!looksLikeLabelPrinter(`${p.name} ${p.displayName}`)) continue
+  const ranked = rankLabelPrinters(devices)
+  const configured = devices.find((d) => d.name === name)
+  const configuredIsDead = looksLikeDeadPrinterPort(
+    configured?.portName,
+    configured?.portDescription
+  )
+  const candidates: string[] = []
+  // Honour an explicit live Settings choice first; skip a dead virtual queue so we don't "succeed"
+  // with a stuck job and tell the cashier it printed.
+  if (configured && !configuredIsDead) candidates.push(name)
+  for (const p of ranked) {
     if (!candidates.includes(p.name)) candidates.push(p.name)
   }
-  // Prefer ZDesigner/Zebra first if the configured name is only a generic alias.
-  const ranked = pickLabelPrinter(devices)
-  if (ranked && ranked.name !== name) {
-    candidates.splice(1, 0, ranked.name)
-  }
+  if (configured && configuredIsDead && !candidates.includes(name)) candidates.push(name)
 
   const tried = new Set<string>()
   let lastTechnical = ''
@@ -564,6 +573,15 @@ export async function printLabelsEpl(
     tried.add(candidate)
     try {
       await sendRaw(eplJob, candidate)
+      // Winspool "success" on a virtual USB port still leaves the job stuck — detect and fall through.
+      if (process.platform === 'win32' && (await windowsLabelJobLooksStuck(candidate))) {
+        log.warn(
+          `[printer] labels accepted by ${candidate} but the job is stuck in the queue (dead port?) — trying next`
+        )
+        await windowsCancelPrinterJobs(candidate)
+        lastTechnical = `job stuck on ${candidate}`
+        continue
+      }
       log.info(`[printer] labels (EPL ${eplJob.length} bytes) sent to ${candidate}`)
       return
     } catch (error) {
@@ -652,14 +670,136 @@ export async function listPrinters(): Promise<PrinterInfo[]> {
   if (!window) return []
 
   const devices = await window.webContents.getPrintersAsync()
+  const ports =
+    process.platform === 'win32' ? await windowsPrinterPortMap().catch(() => new Map()) : new Map()
 
-  return devices.map(
-    (device): PrinterInfo => ({
+  return devices.map((device): PrinterInfo => {
+    const port = ports.get(device.name)
+    return {
       name: device.name,
       displayName: device.displayName || device.name,
-      description: device.description
-    })
-  )
+      description: device.description,
+      portName: port?.portName,
+      portDescription: port?.portDescription
+    }
+  })
+}
+
+/**
+ * Windows-only: map queue name → port name + port description.
+ * Used so we prefer "Barcode Printer" on USB001 "Zebra LP2824" over "ZDesigner LP 2824" on a
+ * dead "Virtual printer port for USB" — Winspool accepts both; only the live port prints.
+ */
+async function windowsPrinterPortMap(): Promise<
+  Map<string, { portName: string; portDescription: string }>
+> {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$ports = @{}
+Get-PrinterPort | ForEach-Object { $ports[$_.Name] = $_.Description }
+Get-Printer | ForEach-Object {
+  $desc = $ports[$_.PortName]
+  if ($null -eq $desc) { $desc = '' }
+  Write-Output (($_ | ConvertTo-Json -Compress) + '|||' + $_.PortName + '|||' + $desc)
+}
+`.trim()
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-ports-'))
+  const scriptPath = join(dir, 'ports.ps1')
+  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+  try {
+    const stdout = await runCapture(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      10_000
+    )
+    const map = new Map<string, { portName: string; portDescription: string }>()
+    for (const line of stdout.split(/\r?\n/)) {
+      const parts = line.split('|||')
+      if (parts.length < 3) continue
+      try {
+        const row = JSON.parse(parts[0]!) as { Name?: string }
+        const name = row.Name?.trim()
+        if (!name) continue
+        map.set(name, { portName: parts[1]!.trim(), portDescription: parts[2]!.trim() })
+      } catch {
+        // skip a bad line
+      }
+    }
+    return map
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/** Like run(), but returns stdout (for port inventory). */
+function runCapture(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      [...args],
+      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`${command} failed: ${String(stderr).trim() || error.message}`))
+          return
+        }
+        resolve(String(stdout))
+      }
+    )
+  })
+}
+
+/** True if the Windows queue still has a recent RAW job that never printed (dead virtual port). */
+async function windowsLabelJobLooksStuck(printerName: string): Promise<boolean> {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Start-Sleep -Milliseconds 1200
+$jobs = @(Get-PrintJob -PrinterName ${JSON.stringify(printerName)} -ErrorAction SilentlyContinue)
+if ($jobs.Count -eq 0) { Write-Output 'clear'; exit 0 }
+$stuck = $jobs | Where-Object { $_.PagesPrinted -eq 0 }
+if (@($stuck).Count -gt 0) { Write-Output 'stuck'; exit 0 }
+Write-Output 'clear'
+`.trim()
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-jobcheck-'))
+  const scriptPath = join(dir, 'check.ps1')
+  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+  try {
+    const stdout = await runCapture(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      8_000
+    )
+    return /\bstuck\b/i.test(stdout)
+  } catch {
+    return false
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function windowsCancelPrinterJobs(printerName: string): Promise<void> {
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Get-PrintJob -PrinterName ${JSON.stringify(printerName)} | Remove-PrintJob -Confirm:$false
+`.trim()
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-jobcancel-'))
+  const scriptPath = join(dir, 'cancel.ps1')
+  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+  try {
+    await run(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      8_000
+    )
+  } catch {
+    // best-effort
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 /**

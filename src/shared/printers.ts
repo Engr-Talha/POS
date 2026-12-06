@@ -11,12 +11,33 @@
 export type NamedPrinter = {
   name: string
   displayName?: string
+  /** Windows spooler port, e.g. USB001 — set when main can read it. */
+  portName?: string
+  /** Windows port description, e.g. "Zebra LP2824" vs "Virtual printer port for USB". */
+  portDescription?: string
 }
 
 /** Combined name + displayName for matching. */
 function haystack(p: NamedPrinter | string): string {
   if (typeof p === 'string') return p
   return `${p.name} ${p.displayName ?? ''}`
+}
+
+/**
+ * Dead / redirected USB queues — Winspool accepts RAW jobs but they never leave the spooler
+ * (PagesPrinted stays 0). Common when Malgary and Insha both install a Zebra queue: one binds to
+ * the real USB001 "Zebra LP2824", the other to "Virtual printer port for USB".
+ */
+export function looksLikeDeadPrinterPort(portName?: string, portDescription?: string): boolean {
+  const text = `${portName ?? ''} ${portDescription ?? ''}`
+  return /virtual\s*printer\s*port|nul:|PORTPROMPT|file:|ts\d+:/i.test(text)
+}
+
+/** Port looks like a live USB device (or a named Zebra port). */
+export function looksLikeLiveLabelPort(portName?: string, portDescription?: string): boolean {
+  const text = `${portName ?? ''} ${portDescription ?? ''}`
+  if (looksLikeDeadPrinterPort(portName, portDescription)) return false
+  return /usb\d+|zebra|lp\s*2824|lp2824/i.test(text)
 }
 
 /**
@@ -60,14 +81,22 @@ function officeScore(p: NamedPrinter): number {
   return 10
 }
 
-/** Prefer a real ZDesigner/Zebra queue over a generic "Barcode Printer" alias from another POS. */
+/**
+ * Rank label queues. A live USB port beats a fancy ZDesigner name on a dead virtual port —
+ * that is the Malgary+Windows case where "sent to ZDesigner" never peels a sticker.
+ */
 function labelScore(p: NamedPrinter): number {
   const text = haystack(p)
-  if (/zdesigner|zebra|eltron|lp[\s_-]?28|zd\d|zt\d/i.test(text)) return 100
-  if (/godex|tsc|argox|datamax|citizen\s*cl|brother\s*ql|dymo/i.test(text)) return 80
-  if (/barcode\s*printer|label\s*printer/i.test(text)) return 40
-  if (looksLikeLabelPrinter(text)) return 20
-  return 0
+  let score = 0
+  if (/zdesigner|zebra|eltron|lp[\s_-]?28|zd\d|zt\d/i.test(text)) score = 100
+  else if (/godex|tsc|argox|datamax|citizen\s*cl|brother\s*ql|dymo/i.test(text)) score = 80
+  else if (/barcode\s*printer|label\s*printer/i.test(text)) score = 70
+  else if (looksLikeLabelPrinter(text)) score = 20
+  else return 0
+
+  if (looksLikeDeadPrinterPort(p.portName, p.portDescription)) score -= 90
+  else if (looksLikeLiveLabelPort(p.portName, p.portDescription)) score += 50
+  return score
 }
 
 /** Best office printer for A4 / receipts, or null if the machine only has Zebra/virtual queues. */
@@ -87,18 +116,17 @@ export function pickOfficePrinter<T extends NamedPrinter>(printers: readonly T[]
   return best
 }
 
-/** Best label / Zebra queue, preferring the real ZDesigner name over a Malgary alias. */
+/** Label queues ranked best-first (live USB Zebra / Malgary alias before dead virtual ports). */
+export function rankLabelPrinters<T extends NamedPrinter>(printers: readonly T[]): T[] {
+  return printers
+    .filter((p) => labelScore(p) > 0)
+    .slice()
+    .sort((a, b) => labelScore(b) - labelScore(a))
+}
+
+/** Best label / Zebra queue — live USB port wins over a ZDesigner name on a dead virtual port. */
 export function pickLabelPrinter<T extends NamedPrinter>(printers: readonly T[]): T | null {
-  let best: T | null = null
-  let bestScore = 0
-  for (const p of printers) {
-    const score = labelScore(p)
-    if (score > bestScore) {
-      best = p
-      bestScore = score
-    }
-  }
-  return best
+  return rankLabelPrinters(printers)[0] ?? null
 }
 
 /**

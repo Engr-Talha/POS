@@ -1202,6 +1202,10 @@ export type PrinterInfo = {
   displayName: string
   /** The OS's longer description — tells two similarly-named printers apart. */
   description: string
+  /** Windows spooler port (USB001, DOT4_001, …). Used to skip dead virtual USB queues. */
+  portName?: string
+  /** Windows port description — e.g. "Zebra LP2824" vs "Virtual printer port for USB". */
+  portDescription?: string
 }
 
 /**
