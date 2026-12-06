@@ -15,6 +15,8 @@ export type NamedPrinter = {
   portName?: string
   /** Windows port description, e.g. "Zebra LP2824" vs "Virtual printer port for USB". */
   portDescription?: string
+  /** Windows driver name, e.g. "Zebra LP2824-Z" (ZPL) vs "ZDesigner LP 2824". */
+  driverName?: string
 }
 
 /** Combined name + displayName for matching. */
@@ -96,6 +98,11 @@ function labelScore(p: NamedPrinter): number {
 
   if (looksLikeDeadPrinterPort(p.portName, p.portDescription)) score -= 90
   else if (looksLikeLiveLabelPort(p.portName, p.portDescription)) score += 50
+
+  // Prefer the ZPL (`-Z`) driver — ZDesigner GDI RAW often prints garbage hex on Windows.
+  const driver = p.driverName ?? ''
+  if (/lp2824-z|zpl/i.test(driver)) score += 80
+  else if (/zdesigner/i.test(driver)) score -= 20
   return score
 }
 

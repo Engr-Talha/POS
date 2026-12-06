@@ -1206,6 +1206,8 @@ export type PrinterInfo = {
   portName?: string
   /** Windows port description — e.g. "Zebra LP2824" vs "Virtual printer port for USB". */
   portDescription?: string
+  /** Windows driver — e.g. "Zebra LP2824-Z" (ZPL-capable). */
+  driverName?: string
 }
 
 /**

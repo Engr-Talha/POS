@@ -680,18 +680,18 @@ export async function listPrinters(): Promise<PrinterInfo[]> {
       displayName: device.displayName || device.name,
       description: device.description,
       portName: port?.portName,
-      portDescription: port?.portDescription
+      portDescription: port?.portDescription,
+      driverName: port?.driverName
     }
   })
 }
 
 /**
- * Windows-only: map queue name → port name + port description.
- * Used so we prefer "Barcode Printer" on USB001 "Zebra LP2824" over "ZDesigner LP 2824" on a
- * dead "Virtual printer port for USB" — Winspool accepts both; only the live port prints.
+ * Windows-only: map queue name → port + driver.
+ * Prefer live USB001 + Zebra LP2824-Z (ZPL) over ZDesigner on a virtual port (garbage RAW).
  */
 async function windowsPrinterPortMap(): Promise<
-  Map<string, { portName: string; portDescription: string }>
+  Map<string, { portName: string; portDescription: string; driverName: string }>
 > {
   const script = `
 $ErrorActionPreference = 'Stop'
@@ -700,7 +700,9 @@ Get-PrinterPort | ForEach-Object { $ports[$_.Name] = $_.Description }
 Get-Printer | ForEach-Object {
   $desc = $ports[$_.PortName]
   if ($null -eq $desc) { $desc = '' }
-  Write-Output (($_ | ConvertTo-Json -Compress) + '|||' + $_.PortName + '|||' + $desc)
+  $driver = $_.DriverName
+  if ($null -eq $driver) { $driver = '' }
+  Write-Output ($_.Name + '|||' + $_.PortName + '|||' + $desc + '|||' + $driver)
 }
 `.trim()
   const dir = mkdtempSync(join(printTempRoot(), 'pos-ports-'))
@@ -712,18 +714,17 @@ Get-Printer | ForEach-Object {
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
       10_000
     )
-    const map = new Map<string, { portName: string; portDescription: string }>()
+    const map = new Map<string, { portName: string; portDescription: string; driverName: string }>()
     for (const line of stdout.split(/\r?\n/)) {
       const parts = line.split('|||')
-      if (parts.length < 3) continue
-      try {
-        const row = JSON.parse(parts[0]!) as { Name?: string }
-        const name = row.Name?.trim()
-        if (!name) continue
-        map.set(name, { portName: parts[1]!.trim(), portDescription: parts[2]!.trim() })
-      } catch {
-        // skip a bad line
-      }
+      if (parts.length < 4) continue
+      const name = parts[0]!.trim()
+      if (!name) continue
+      map.set(name, {
+        portName: parts[1]!.trim(),
+        portDescription: parts[2]!.trim(),
+        driverName: parts[3]!.trim()
+      })
     }
     return map
   } finally {
