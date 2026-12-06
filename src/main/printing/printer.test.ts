@@ -68,7 +68,8 @@ const {
   looksLikeLabelPrinter,
   looksLikeVirtualPrinter,
   pickOfficePrinter,
-  pickLabelPrinter
+  pickLabelPrinter,
+  buildWindowsRawPsScript
 } = await import('./printer')
 
 beforeEach(() => {
@@ -298,6 +299,19 @@ describe('openCashDrawer', () => {
     } finally {
       Object.defineProperty(process, 'platform', { value: original })
     }
+  })
+
+  /**
+   * REGRESSION — Windows PowerShell `-File` + UTF-8 without BOM.
+   * An em-dash in the error string was mis-read as `�?"`, the script failed to parse, and labels
+   * never reached OpenPrinter even though the Zebra was online.
+   */
+  it('Windows RAW PowerShell helper is ASCII-only (no Unicode punctuation)', () => {
+    const script = buildWindowsRawPsScript('ZDesigner LP 2824', 'C:\\Temp\\job.bin')
+    expect([...script].every((ch) => ch.charCodeAt(0) <= 0x7f)).toBe(true)
+    expect(script).toContain("Raw print failed for ")
+    expect(script).toContain(' -- ')
+    expect(script).not.toMatch(/\u2014/) // em-dash
   })
 
   /** The owner mistyped the code in Settings. Tell them THAT — not "spawn ENOENT". */

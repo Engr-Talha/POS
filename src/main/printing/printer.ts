@@ -773,26 +773,15 @@ async function sendRaw(bytes: Buffer, printerName: string): Promise<void> {
 }
 
 /**
- * Windows RAW print via winspool — no share required.
+ * Build the Winspool PowerShell helper used by sendRawWindows.
  *
- * PowerShell + a tiny P/Invoke helper (no native npm module — the project path has spaces and
- * node-gyp is a known trap). Tries datatype `RAW` first; Type-4 / XPS Zebra drivers need
- * `XPS_PASS` or the job is accepted and then silently discarded.
+ * Exported for a regression test: the script MUST be ASCII-only. Windows PowerShell `-File` without
+ * a BOM mis-parses UTF-8 punctuation (an em-dash became `�?"`) and the script dies before OpenPrinter
+ * — so labels never leave the spooler queue even when the Zebra is online.
  */
-async function sendRawWindows(filePath: string, printerName: string): Promise<void> {
-  const dir = mkdtempSync(join(printTempRoot(), 'pos-raw-ps-'))
-  const scriptPath = join(dir, 'send-raw.ps1')
-  // Always pass the real (non-8.3) path into PowerShell — short TEMP names with a trailing
-  // ".RIA" segment have bitten Windows shops with dotted usernames.
-  let resolvedFile = filePath
-  try {
-    resolvedFile = realpathSync(filePath)
-  } catch {
-    resolvedFile = filePath
-  }
-  // Embed paths as single-quoted PowerShell literals (escape embedded single quotes).
+export function buildWindowsRawPsScript(printerName: string, filePath: string): string {
   const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`
-  const script = `
+  return `
 $ErrorActionPreference = 'Stop'
 Add-Type -Language CSharp -TypeDefinition @"
 using System;
@@ -845,7 +834,7 @@ public class PosRawPrinter {
 }
 "@
 $printer = ${psQuote(printerName)}
-$path = ${psQuote(resolvedFile)}
+$path = ${psQuote(filePath)}
 $bytes = [System.IO.File]::ReadAllBytes($path)
 $errors = @()
 foreach ($dataType in @('RAW', 'XPS_PASS')) {
@@ -856,12 +845,34 @@ foreach ($dataType in @('RAW', 'XPS_PASS')) {
     $errors += ($dataType + ': ' + $_.Exception.Message)
   }
 }
-Write-Error ("Raw print failed for " + $printer + " — " + ($errors -join ' | '))
+Write-Error ("Raw print failed for " + $printer + " -- " + ($errors -join ' | '))
 exit 1
 `.trim()
+}
+
+/**
+ * Windows RAW print via winspool — no share required.
+ *
+ * PowerShell + a tiny P/Invoke helper (no native npm module — the project path has spaces and
+ * node-gyp is a known trap). Tries datatype `RAW` first; Type-4 / XPS Zebra drivers need
+ * `XPS_PASS` or the job is accepted and then silently discarded.
+ */
+async function sendRawWindows(filePath: string, printerName: string): Promise<void> {
+  const dir = mkdtempSync(join(printTempRoot(), 'pos-raw-ps-'))
+  const scriptPath = join(dir, 'send-raw.ps1')
+  // Always pass the real (non-8.3) path into PowerShell — short TEMP names with a trailing
+  // ".RIA" segment have bitten Windows shops with dotted usernames.
+  let resolvedFile = filePath
+  try {
+    resolvedFile = realpathSync(filePath)
+  } catch {
+    resolvedFile = filePath
+  }
+  const script = buildWindowsRawPsScript(printerName, resolvedFile)
 
   try {
-    writeFileSync(scriptPath, script, 'utf8')
+    // UTF-8 BOM so Windows PowerShell `-File` reads the script correctly on non-ASCII paths too.
+    writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
     await run(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
